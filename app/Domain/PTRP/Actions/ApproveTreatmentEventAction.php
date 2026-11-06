@@ -2,10 +2,10 @@
 
 namespace App\Domain\PTRP\Actions;
 
+use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Models\ClosedPeriod;
 use App\Models\MonthlyAttendanceReview;
-use App\Models\Sector;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Illuminate\Support\Facades\Log;
@@ -41,10 +41,9 @@ class ApproveTreatmentEventAction
             }
 
             // 2. Delimitação Territorial/Setorial: Gestor só aprova colaboradores dos seus setores gerenciados
-            $managedSectorIds = Sector::where('manager_id', $approvedBy->id)->pluck('id');
-            $employeeSectorId = $event->employee?->sector_id;
+            $employeeSectorId = $event->employee?->sector_id ? (int) $event->employee->sector_id : null;
 
-            if (! $employeeSectorId || ! $managedSectorIds->contains($employeeSectorId)) {
+            if (! app(SectorScopeService::class)->canManageSector($approvedBy, $employeeSectorId)) {
                 throw new \DomainException('O Gestor Imediato só possui autorização para aprovar solicitações de colaboradores dos seus setores de gestão.');
             }
         } elseif (! $approvedBy->isAdmin()) {

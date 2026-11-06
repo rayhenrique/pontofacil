@@ -169,7 +169,7 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
             }
             $employees = $empQuery->get();
         } else {
-            $sectors = Sector::where('manager_id', $user->id)->orderBy('name')->get();
+            $sectors = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorsQuery($user)->orderBy('name')->get();
             $managedSectorIds = $sectors->pluck('id');
             $empQuery = Employee::with('user', 'sector')->whereIn('sector_id', $managedSectorIds)->orderBy('id');
             if (!empty($this->sectorId) && $managedSectorIds->contains((int)$this->sectorId)) {

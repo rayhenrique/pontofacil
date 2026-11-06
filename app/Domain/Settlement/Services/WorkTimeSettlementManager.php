@@ -2,6 +2,7 @@
 
 namespace App\Domain\Settlement\Services;
 
+use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Actions\RecordTimeBankTransactionAction;
 use App\Domain\PTRP\Enums\TimeBankTransactionType;
 use App\Domain\Settlement\Enums\SettlementDischargeType;
@@ -9,7 +10,6 @@ use App\Domain\Settlement\Enums\SettlementOriginType;
 use App\Domain\Settlement\Enums\WorkTimeSettlementStatus;
 use App\Domain\Settlement\Enums\WorkTimeSettlementType;
 use App\Models\Employee;
-use App\Models\Sector;
 use App\Models\TimeBankAccount;
 use App\Models\User;
 use App\Models\WorkTimeSettlement;
@@ -591,8 +591,8 @@ class WorkTimeSettlementManager
             }
 
             // Delimitação por Escopo Setorial
-            $employeeSectorId = $employee->sector_id;
-            $isManaged = $employeeSectorId && Sector::where('manager_id', $actor->id)->where('id', $employeeSectorId)->exists();
+            $employeeSectorId = $employee->sector_id ? (int) $employee->sector_id : null;
+            $isManaged = app(SectorScopeService::class)->canManageSector($actor, $employeeSectorId);
 
             if (! $isManaged) {
                 throw new DomainException('O gestor não possui autorização para operar colaboradores fora de seu escopo de gestão.');

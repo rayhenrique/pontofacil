@@ -8,6 +8,7 @@ use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -83,9 +84,10 @@ class User extends Authenticatable
         return $this->hasMany(TimeAdjustment::class, 'adjusted_by');
     }
 
-    public function managedSectors(): HasMany
+    public function managedSectors(): BelongsToMany
     {
-        return $this->hasMany(Sector::class, 'manager_id');
+        return $this->belongsToMany(Sector::class, 'sector_managers')
+            ->withTimestamps();
     }
 
     public function employee(): HasOne

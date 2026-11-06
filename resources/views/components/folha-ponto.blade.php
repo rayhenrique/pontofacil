@@ -165,7 +165,7 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
         }
 
         if ($currentUser->role === UserRole::Manager) {
-            $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
+            $managedSectorIds = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($currentUser);
             $allowedUserIds = Employee::whereIn('sector_id', $managedSectorIds)->pluck('user_id');
 
             if (! $allowedUserIds->contains($targetUserId)) {
@@ -383,23 +383,294 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
         };
     }
 
+    private function resolveSelectableUsers(User $currentUser): Collection
+    {
+        if ($currentUser->role === UserRole::Admin) {
+            return User::orderBy('name')->get();
+        }
+
+        if ($currentUser->role === UserRole::Manager) {
+            $managedSectorIds = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($currentUser);
+            $employeeUserIds = Employee::whereIn('sector_id', $managedSectorIds)->pluck('user_id');
+            $allowedUserIds = $employeeUserIds->push($currentUser->id)->unique();
+
+            return User::whereIn('id', $allowedUserIds)->orderBy('name')->get();
+        }
+
+        return collect([$currentUser]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $monthJourneyData
+     * @param  array<int, mixed>  $shiftsRows
+     * @return array{0: string, 1: string}
+     */
+    private function resolveScheduleMetadata(
+        bool $isClosedPeriod,
+        array $monthJourneyData,
+        mixed $workSchedule,
+        ?Employee $employee,
+        string $activeModel,
+        array $shiftsRows,
+        mixed $preloadedShifts
+    ): array {
+        $scheduleName = null;
+        if ($isClosedPeriod) {
+            $schedSnap = $monthJourneyData['scheduleSnapshot'] ?? null;
+            if ($schedSnap && ! empty($schedSnap['name'])) {
+                $scheduleName = $schedSnap['name'];
+            }
+        } else {
+            if ($workSchedule && $workSchedule->isAuthorizedForRegime($employee?->legal_regime)) {
+                $scheduleName = $workSchedule->name;
+            } elseif ($activeModel === 'shifts' && ! empty($shiftsRows)) {
+                $firstShift = $preloadedShifts->first();
+                $scheduleName = $firstShift?->workSchedule?->name
+                    ?? ($firstShift?->shift_type?->label() ? 'Plantão '.$firstShift->shift_type->label() : 'Escala de Plantões');
+            }
+        }
+
+        if (empty($scheduleName)) {
+            return ['Escala não configurada', 'Escala não configurada'];
+        }
+
+        $scheduleSummary = $scheduleName;
+        if ($activeModel === 'shifts') {
+            if ($preloadedShifts && $preloadedShifts->isNotEmpty()) {
+                $firstActive = $preloadedShifts->first(fn ($s) => empty($s->is_day_off) && ! empty($s->start_at_local));
+                if ($firstActive) {
+                    $startT = Carbon::parse($firstActive->start_at_local)->format('H:i');
+                    $endT = Carbon::parse($firstActive->end_at_local)->format('H:i');
+                    $scheduleSummary .= " (Previsto: {$startT} às {$endT})";
+                }
+            } elseif (! empty($monthJourneyData['shiftsSnapshot'])) {
+                $firstActive = collect($monthJourneyData['shiftsSnapshot'])->first(fn ($s) => empty($s['is_day_off']) && ! empty($s['start_at_local']));
+                if ($firstActive) {
+                    $startT = Carbon::parse($firstActive['start_at_local'])->format('H:i');
+                    $endT = Carbon::parse($firstActive['end_at_local'])->format('H:i');
+                    $scheduleSummary .= " (Previsto: {$startT} às {$endT})";
+                }
+            }
+        } elseif ($workSchedule && $workSchedule->isAuthorizedForRegime($employee?->legal_regime)) {
+            $firstDaySched = collect($workSchedule->schedule_data)->first(fn ($d) => ! empty($d['active']));
+            if ($firstDaySched && ! empty($firstDaySched['periods'])) {
+                $periodsStr = collect($firstDaySched['periods'])->map(fn ($p) => ($p['start'] ?? '').'–'.($p['end'] ?? ''))->implode(' / ');
+                if ($periodsStr) {
+                    $scheduleSummary .= " ({$periodsStr})";
+                }
+            }
+        }
+
+        return [$scheduleName, $scheduleSummary];
+    }
+
+    /**
+     * @param  array<string, mixed>  $monthJourneyData
+     */
+    private function resolveMonthTreatmentsList(
+        ?Employee $employee,
+        bool $isClosedPeriod,
+        array $monthJourneyData,
+        Carbon $periodStart,
+        Carbon $periodEnd
+    ): Collection {
+        if (! $employee) {
+            return collect([]);
+        }
+
+        if ($isClosedPeriod) {
+            $rawTreatments = $monthJourneyData['treatmentSnapshot'] ?? [];
+
+            return collect($rawTreatments)->map(function ($t): array {
+                $eff = isset($t['effective_at']) ? Carbon::parse($t['effective_at']) : null;
+                $typeEnum = is_string($t['type'] ?? null) ? TreatmentEventType::tryFrom($t['type']) : ($t['type'] ?? null);
+                $typeLabel = $typeEnum?->label() ?? ($t['type'] ?? 'Ajuste de Ponto');
+                $timeOrRef = $eff ? $eff->format('H:i') : 'Competência';
+                if (! empty($t['reference_punch_id'])) {
+                    $timeOrRef = 'Marcação ref.';
+                } elseif ($typeEnum === TreatmentEventType::AbsenceJustified) {
+                    $timeOrRef = 'Dia integral';
+                }
+
+                return [
+                    'date' => $eff ? $eff->format('d/m/Y') : '--/--/----',
+                    'type_label' => $typeLabel,
+                    'time_or_ref' => $timeOrRef,
+                    'status_label' => 'Aprovado (Snapshot)',
+                    'reason' => $t['reason_text'] ?? 'Conforme análise do RH',
+                ];
+            });
+        }
+
+        $treatments = TreatmentEvent::where(function ($q) use ($employee): void {
+            $q->where('employee_id', $employee->id)
+                ->orWhere('employment_id', $employee->id);
+        })
+            ->whereBetween('effective_at', [$periodStart, $periodEnd])
+            ->orderBy('effective_at')
+            ->get();
+
+        return $treatments->map(function ($t): array {
+            $typeLabel = $t->type?->label() ?? 'Ajuste de Ponto';
+            $timeOrRef = $t->effective_at ? $t->effective_at->format('H:i') : 'Competência';
+            if ($t->reference_punch_id) {
+                $timeOrRef = 'Marcação ref.';
+            } elseif ($t->type === TreatmentEventType::AbsenceJustified) {
+                $timeOrRef = 'Dia integral';
+            }
+
+            $reason = $t->reason_text ?? '';
+            if ($t->rejection_reason) {
+                $reason = $reason ? "{$reason} [Recusa: {$t->rejection_reason}]" : "Recusa: {$t->rejection_reason}";
+            }
+            $reason = $reason ?: 'Solicitação de ajuste';
+
+            return [
+                'date' => $t->effective_at ? $t->effective_at->format('d/m/Y') : '--/--/----',
+                'type_label' => $typeLabel,
+                'time_or_ref' => $timeOrRef,
+                'status_label' => $t->status?->label() ?? 'Pendente',
+                'reason' => $reason,
+            ];
+        });
+    }
+
+    /**
+     * @param  array<int|string, array<string, mixed>>  $daysCalculated
+     * @return array<string, int|string|bool>
+     */
+    private function summarizeJourneyTotals(int $totalWorkedMinutes, array $daysCalculated): array
+    {
+        $totalScheduledMinutes = 0;
+        $totalPhysicalNightMinutes = 0;
+        $totalLegalNightMinutes = 0;
+        $totalOvertimeMinutes = 0;
+        $incompleteDaysCount = 0;
+        $isPendingConfigOverall = false;
+
+        foreach ($daysCalculated as $dayData) {
+            $totalScheduledMinutes += (int) ($dayData['scheduled_minutes'] ?? 0);
+            $totalPhysicalNightMinutes += (int) ($dayData['night_minutes'] ?? 0);
+            $totalLegalNightMinutes += (int) ($dayData['night_equivalent_minutes'] ?? 0);
+            $totalOvertimeMinutes += (int) ($dayData['overtime_minutes'] ?? 0);
+            if (! empty($dayData['is_incomplete'])) {
+                $incompleteDaysCount++;
+            }
+            if (! empty($dayData['is_pending_configuration'])) {
+                $isPendingConfigOverall = true;
+            }
+        }
+
+        return [
+            'isPendingConfigOverall' => $isPendingConfigOverall,
+            'totalWorkedMinutes' => $totalWorkedMinutes,
+            'totalWorkedFormatted' => sprintf('%dh %02dm', intdiv($totalWorkedMinutes, 60), $totalWorkedMinutes % 60),
+            'totalScheduledMinutes' => $totalScheduledMinutes,
+            'totalScheduledFormatted' => sprintf('%dh %02dm', intdiv($totalScheduledMinutes, 60), $totalScheduledMinutes % 60),
+            'totalPhysicalNightMinutes' => $totalPhysicalNightMinutes,
+            'totalPhysicalNightFormatted' => sprintf('%dh %02dm', intdiv($totalPhysicalNightMinutes, 60), $totalPhysicalNightMinutes % 60),
+            'totalLegalNightMinutes' => $totalLegalNightMinutes,
+            'totalLegalNightFormatted' => sprintf('%dh %02dm', intdiv($totalLegalNightMinutes, 60), $totalLegalNightMinutes % 60),
+            'totalOvertimeMinutes' => $totalOvertimeMinutes,
+            'totalOvertimeFormatted' => sprintf('+%dh %02dm', intdiv($totalOvertimeMinutes, 60), $totalOvertimeMinutes % 60),
+            'incompleteDaysCount' => $incompleteDaysCount,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $daysCalculated
+     * @param  array<string, mixed>  $groupedEntries
+     * @param  array<int, mixed>  $shiftsSnapshot
+     * @return array{administrativeRows: array<int, mixed>, continuousRows: array<int, mixed>, nocturnalRows: array<int, mixed>, shiftsRows: array<int, mixed>}
+     */
+    private function resolveModelRows(
+        ?Employee $employee,
+        string $activeModel,
+        int $daysInMonth,
+        ?WorkSchedule $workSchedule,
+        mixed $establishment,
+        WorkCalendarService $calendarService,
+        Collection $monthCalendarEvents,
+        array $daysCalculated,
+        array $groupedEntries,
+        Carbon $periodStart,
+        Carbon $periodEnd,
+        bool $isClosedPeriod,
+        array $shiftsSnapshot,
+        Collection $preloadedShifts
+    ): array {
+        $rows = [
+            'administrativeRows' => [],
+            'continuousRows' => [],
+            'nocturnalRows' => [],
+            'shiftsRows' => [],
+        ];
+
+        if (! $employee) {
+            return $rows;
+        }
+
+        if ($activeModel === 'administrative' || $activeModel === 'blank') {
+            $rows['administrativeRows'] = $this->buildAdministrativeRows(
+                daysInMonth: $daysInMonth,
+                employee: $employee,
+                workSchedule: $workSchedule,
+                establishment: $establishment,
+                calendarService: $calendarService,
+                calendarEvents: $monthCalendarEvents,
+                daysCalculated: $daysCalculated,
+                groupedEntries: $groupedEntries
+            );
+        } elseif ($activeModel === 'continuous') {
+            $rows['continuousRows'] = $this->buildContinuousRows(
+                daysInMonth: $daysInMonth,
+                employee: $employee,
+                workSchedule: $workSchedule,
+                establishment: $establishment,
+                calendarService: $calendarService,
+                calendarEvents: $monthCalendarEvents,
+                daysCalculated: $daysCalculated,
+                groupedEntries: $groupedEntries
+            );
+        } elseif ($activeModel === 'nocturnal') {
+            $rows['nocturnalRows'] = $this->buildNocturnalRows(
+                daysInMonth: $daysInMonth,
+                employee: $employee,
+                workSchedule: $workSchedule,
+                establishment: $establishment,
+                calendarService: $calendarService,
+                calendarEvents: $monthCalendarEvents,
+                daysCalculated: $daysCalculated,
+                groupedEntries: $groupedEntries
+            );
+        } elseif ($activeModel === 'shifts') {
+            $rows['shiftsRows'] = $this->buildShiftsRows(
+                employee: $employee,
+                periodStart: $periodStart,
+                periodEnd: $periodEnd,
+                daysCalculated: $daysCalculated,
+                groupedEntries: $groupedEntries,
+                workSchedule: $workSchedule,
+                isClosedPeriod: $isClosedPeriod,
+                shiftsSnapshot: $shiftsSnapshot,
+                preloadedShifts: $preloadedShifts,
+                establishment: $establishment
+            );
+        }
+
+        return $rows;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
     public function with(): array
     {
         $currentUser = Auth::user();
         $isAdmin = $currentUser->role === UserRole::Admin;
         $isManager = $currentUser->role === UserRole::Manager;
 
-        $selectableUsers = collect([]);
-        if ($isAdmin) {
-            $selectableUsers = User::orderBy('name')->get();
-        } elseif ($isManager) {
-            $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
-            $employeeUserIds = Employee::whereIn('sector_id', $managedSectorIds)->pluck('user_id');
-            $allowedUserIds = $employeeUserIds->push($currentUser->id)->unique();
-            $selectableUsers = User::whereIn('id', $allowedUserIds)->orderBy('name')->get();
-        } else {
-            $selectableUsers = collect([$currentUser]);
-        }
+        $selectableUsers = $this->resolveSelectableUsers($currentUser);
 
         $canSelectUser = $isAdmin || ($isManager && $selectableUsers->count() > 1);
         $selectedUser = User::with('employee.sector.establishment')->find($this->userId) ?? $currentUser;
@@ -450,198 +721,45 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
                 ->orderBy('start_at_local')
                 ->get();
 
-        // Indicadores Totais de Jornada
-        $totalWorkedMinutes = (int) ($monthJourneyData['totalWorkedMinutes'] ?? 0);
-        $totalScheduledMinutes = 0;
-        $totalPhysicalNightMinutes = 0;
-        $totalLegalNightMinutes = 0;
-        $totalOvertimeMinutes = 0;
-        $incompleteDaysCount = 0;
-        $isPendingConfigOverall = false;
+        $totals = $this->summarizeJourneyTotals(
+            totalWorkedMinutes: (int) ($monthJourneyData['totalWorkedMinutes'] ?? 0),
+            daysCalculated: $daysCalculated,
+        );
 
-        foreach ($daysCalculated as $dayData) {
-            $totalScheduledMinutes += (int) ($dayData['scheduled_minutes'] ?? 0);
-            $totalPhysicalNightMinutes += (int) ($dayData['night_minutes'] ?? 0);
-            $totalLegalNightMinutes += (int) ($dayData['night_equivalent_minutes'] ?? 0);
-            $totalOvertimeMinutes += (int) ($dayData['overtime_minutes'] ?? 0);
-            if (! empty($dayData['is_incomplete'])) {
-                $incompleteDaysCount++;
-            }
-            if (! empty($dayData['is_pending_configuration'])) {
-                $isPendingConfigOverall = true;
-            }
-        }
+        $modelRows = $this->resolveModelRows(
+            employee: $employee,
+            activeModel: $activeModel,
+            daysInMonth: $daysInMonth,
+            workSchedule: $workSchedule,
+            establishment: $establishment,
+            calendarService: $calendarService,
+            monthCalendarEvents: $monthCalendarEvents,
+            daysCalculated: $daysCalculated,
+            groupedEntries: $groupedEntries,
+            periodStart: $periodStart,
+            periodEnd: $periodEnd,
+            isClosedPeriod: $isClosedPeriod,
+            shiftsSnapshot: $monthJourneyData['shiftsSnapshot'] ?? [],
+            preloadedShifts: $preloadedShifts,
+        );
 
-        // Formatações de Resumo
-        $totalWorkedFormatted = sprintf('%dh %02dm', intdiv($totalWorkedMinutes, 60), $totalWorkedMinutes % 60);
-        $totalScheduledFormatted = sprintf('%dh %02dm', intdiv($totalScheduledMinutes, 60), $totalScheduledMinutes % 60);
-        $totalPhysicalNightFormatted = sprintf('%dh %02dm', intdiv($totalPhysicalNightMinutes, 60), $totalPhysicalNightMinutes % 60);
-        $totalLegalNightFormatted = sprintf('%dh %02dm', intdiv($totalLegalNightMinutes, 60), $totalLegalNightMinutes % 60);
-        $totalOvertimeFormatted = sprintf('+%dh %02dm', intdiv($totalOvertimeMinutes, 60), $totalOvertimeMinutes % 60);
+        [$scheduleName, $scheduleSummary] = $this->resolveScheduleMetadata(
+            isClosedPeriod: $isClosedPeriod,
+            monthJourneyData: $monthJourneyData,
+            workSchedule: $workSchedule,
+            employee: $employee,
+            activeModel: $activeModel,
+            shiftsRows: $modelRows['shiftsRows'],
+            preloadedShifts: $preloadedShifts,
+        );
 
-        // Construção das Linhas de Dados exclusivamente para o modelo ativo (Elimina N+1 e processamento redundante)
-        $administrativeRows = [];
-        $continuousRows = [];
-        $nocturnalRows = [];
-        $shiftsRows = [];
-
-        if ($employee) {
-            if ($activeModel === 'administrative' || $activeModel === 'blank') {
-                $administrativeRows = $this->buildAdministrativeRows(
-                    daysInMonth: $daysInMonth,
-                    employee: $employee,
-                    workSchedule: $workSchedule,
-                    establishment: $establishment,
-                    calendarService: $calendarService,
-                    calendarEvents: $monthCalendarEvents,
-                    daysCalculated: $daysCalculated,
-                    groupedEntries: $groupedEntries
-                );
-            } elseif ($activeModel === 'continuous') {
-                $continuousRows = $this->buildContinuousRows(
-                    daysInMonth: $daysInMonth,
-                    employee: $employee,
-                    workSchedule: $workSchedule,
-                    establishment: $establishment,
-                    calendarService: $calendarService,
-                    calendarEvents: $monthCalendarEvents,
-                    daysCalculated: $daysCalculated,
-                    groupedEntries: $groupedEntries
-                );
-            } elseif ($activeModel === 'nocturnal') {
-                $nocturnalRows = $this->buildNocturnalRows(
-                    daysInMonth: $daysInMonth,
-                    employee: $employee,
-                    workSchedule: $workSchedule,
-                    establishment: $establishment,
-                    calendarService: $calendarService,
-                    calendarEvents: $monthCalendarEvents,
-                    daysCalculated: $daysCalculated,
-                    groupedEntries: $groupedEntries
-                );
-            } elseif ($activeModel === 'shifts') {
-                $shiftsRows = $this->buildShiftsRows(
-                    employee: $employee,
-                    periodStart: $periodStart,
-                    periodEnd: $periodEnd,
-                    daysCalculated: $daysCalculated,
-                    groupedEntries: $groupedEntries,
-                    workSchedule: $workSchedule,
-                    isClosedPeriod: $isClosedPeriod,
-                    shiftsSnapshot: $monthJourneyData['shiftsSnapshot'] ?? [],
-                    preloadedShifts: $preloadedShifts,
-                    establishment: $establishment
-                );
-            }
-        }
-
-        // Resolução rigorosa do Nome da Escala
-        $scheduleName = null;
-        if ($isClosedPeriod) {
-            $schedSnap = $monthJourneyData['scheduleSnapshot'] ?? null;
-            if ($schedSnap && ! empty($schedSnap['name'])) {
-                $scheduleName = $schedSnap['name'];
-            }
-        } else {
-            if ($workSchedule && $workSchedule->isAuthorizedForRegime($employee?->legal_regime)) {
-                $scheduleName = $workSchedule->name;
-            } elseif ($activeModel === 'shifts' && ! empty($shiftsRows)) {
-                $firstShift = $preloadedShifts->first();
-                $scheduleName = $firstShift?->workSchedule?->name 
-                    ?? ($firstShift?->shift_type?->label() ? 'Plantão '.$firstShift->shift_type->label() : 'Escala de Plantões');
-            }
-        }
-
-        if (empty($scheduleName)) {
-            $scheduleName = 'Escala não configurada';
-            $scheduleSummary = 'Escala não configurada';
-        } else {
-            $scheduleSummary = $scheduleName;
-            if ($activeModel === 'shifts') {
-                if ($preloadedShifts && $preloadedShifts->isNotEmpty()) {
-                    $firstActive = $preloadedShifts->first(fn ($s) => empty($s->is_day_off) && ! empty($s->start_at_local));
-                    if ($firstActive) {
-                        $startT = Carbon::parse($firstActive->start_at_local)->format('H:i');
-                        $endT = Carbon::parse($firstActive->end_at_local)->format('H:i');
-                        $scheduleSummary .= " (Previsto: {$startT} às {$endT})";
-                    }
-                } elseif (! empty($monthJourneyData['shiftsSnapshot'])) {
-                    $firstActive = collect($monthJourneyData['shiftsSnapshot'])->first(fn ($s) => empty($s['is_day_off']) && ! empty($s['start_at_local']));
-                    if ($firstActive) {
-                        $startT = Carbon::parse($firstActive['start_at_local'])->format('H:i');
-                        $endT = Carbon::parse($firstActive['end_at_local'])->format('H:i');
-                        $scheduleSummary .= " (Previsto: {$startT} às {$endT})";
-                    }
-                }
-            } elseif ($workSchedule && $workSchedule->isAuthorizedForRegime($employee?->legal_regime)) {
-                $firstDaySched = collect($workSchedule->schedule_data)->first(fn ($d) => ! empty($d['active']));
-                if ($firstDaySched && ! empty($firstDaySched['periods'])) {
-                    $periodsStr = collect($firstDaySched['periods'])->map(fn ($p) => ($p['start'] ?? '').'–'.($p['end'] ?? ''))->implode(' / ');
-                    if ($periodsStr) {
-                        $scheduleSummary .= " ({$periodsStr})";
-                    }
-                }
-            }
-        }
-
-        // Tratamentos e Justificativas da competência para o Quadro de Tratamentos
-        $monthTreatmentsList = collect([]);
-        if ($employee) {
-            if ($isClosedPeriod) {
-                $rawTreatments = $monthJourneyData['treatmentSnapshot'] ?? [];
-                $monthTreatmentsList = collect($rawTreatments)->map(function ($t) {
-                    $eff = isset($t['effective_at']) ? Carbon::parse($t['effective_at']) : null;
-                    $typeEnum = is_string($t['type'] ?? null) ? TreatmentEventType::tryFrom($t['type']) : ($t['type'] ?? null);
-                    $typeLabel = $typeEnum?->label() ?? ($t['type'] ?? 'Ajuste de Ponto');
-                    $timeOrRef = $eff ? $eff->format('H:i') : 'Competência';
-                    if (! empty($t['reference_punch_id'])) {
-                        $timeOrRef = 'Marcação ref.';
-                    } elseif ($typeEnum === TreatmentEventType::AbsenceJustified) {
-                        $timeOrRef = 'Dia integral';
-                    }
-
-                    return [
-                        'date' => $eff ? $eff->format('d/m/Y') : '--/--/----',
-                        'type_label' => $typeLabel,
-                        'time_or_ref' => $timeOrRef,
-                        'status_label' => 'Aprovado (Snapshot)',
-                        'reason' => $t['reason_text'] ?? 'Conforme análise do RH',
-                    ];
-                });
-            } else {
-                $treatments = TreatmentEvent::where(function ($q) use ($employee) {
-                    $q->where('employee_id', $employee->id)
-                        ->orWhere('employment_id', $employee->id);
-                })
-                    ->whereBetween('effective_at', [$periodStart, $periodEnd])
-                    ->orderBy('effective_at')
-                    ->get();
-
-                $monthTreatmentsList = $treatments->map(function ($t) {
-                    $typeLabel = $t->type?->label() ?? 'Ajuste de Ponto';
-                    $timeOrRef = $t->effective_at ? $t->effective_at->format('H:i') : 'Competência';
-                    if ($t->reference_punch_id) {
-                        $timeOrRef = 'Marcação ref.';
-                    } elseif ($t->type === TreatmentEventType::AbsenceJustified) {
-                        $timeOrRef = 'Dia integral';
-                    }
-
-                    $reason = $t->reason_text ?? '';
-                    if ($t->rejection_reason) {
-                        $reason = $reason ? "{$reason} [Recusa: {$t->rejection_reason}]" : "Recusa: {$t->rejection_reason}";
-                    }
-                    $reason = $reason ?: 'Solicitação de ajuste';
-
-                    return [
-                        'date' => $t->effective_at ? $t->effective_at->format('d/m/Y') : '--/--/----',
-                        'type_label' => $typeLabel,
-                        'time_or_ref' => $timeOrRef,
-                        'status_label' => $t->status?->label() ?? 'Pendente',
-                        'reason' => $reason,
-                    ];
-                });
-            }
-        }
+        $monthTreatmentsList = $this->resolveMonthTreatmentsList(
+            employee: $employee,
+            isClosedPeriod: $isClosedPeriod,
+            monthJourneyData: $monthJourneyData,
+            periodStart: $periodStart,
+            periodEnd: $periodEnd,
+        );
 
         return [
             'isMissingEmployee' => (bool) ($monthJourneyData['isMissingEmployee'] ?? false),
@@ -663,18 +781,7 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
             'scheduleName' => $scheduleName,
             'scheduleSummary' => $scheduleSummary,
             'monthTreatmentsList' => $monthTreatmentsList,
-            'isPendingConfigOverall' => $isPendingConfigOverall,
-            'totalWorkedMinutes' => $totalWorkedMinutes,
-            'totalWorkedFormatted' => $totalWorkedFormatted,
-            'totalScheduledMinutes' => $totalScheduledMinutes,
-            'totalScheduledFormatted' => $totalScheduledFormatted,
-            'totalPhysicalNightMinutes' => $totalPhysicalNightMinutes,
-            'totalPhysicalNightFormatted' => $totalPhysicalNightFormatted,
-            'totalLegalNightMinutes' => $totalLegalNightMinutes,
-            'totalLegalNightFormatted' => $totalLegalNightFormatted,
-            'totalOvertimeMinutes' => $totalOvertimeMinutes,
-            'totalOvertimeFormatted' => $totalOvertimeFormatted,
-            'incompleteDaysCount' => $incompleteDaysCount,
+            ...$totals,
             'jobTitle' => $this->jobTitle,
             'contractType' => $this->contractType,
             'workload' => $this->workload,
@@ -684,10 +791,7 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
             'cpf' => $this->cpf,
             'admissionDate' => $this->admissionDate,
             'establishmentName' => $this->establishmentName,
-            'administrativeRows' => $administrativeRows,
-            'continuousRows' => $continuousRows,
-            'nocturnalRows' => $nocturnalRows,
-            'shiftsRows' => $shiftsRows,
+            ...$modelRows,
         ];
     }
 

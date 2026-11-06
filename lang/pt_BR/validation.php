@@ -185,6 +185,8 @@ return [
         'userId' => 'colaborador',
         'user_id' => 'usuário',
         'manager_id' => 'responsável',
+        'manager_ids' => 'responsáveis pelo setor',
+        'manager_ids.*' => 'responsável selecionado',
         'description' => 'descrição',
         'date' => 'data',
         'time' => 'horário',

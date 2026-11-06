@@ -56,6 +56,11 @@ class UserPolicy
         return $this->scopeService->canManageSector($user, (int) $sector->id);
     }
 
+    public function viewSectorQrCode(User $user, Sector $sector): bool
+    {
+        return $this->scopeService->canViewSectorQrCode($user, $sector);
+    }
+
     public function manageEmployeeScope(User $user, Employee $employee): bool
     {
         return $this->scopeService->canManageEmployee($user, $employee);

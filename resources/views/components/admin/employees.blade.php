@@ -101,7 +101,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $this->resetPage();
         $user = Auth::user();
         if ($user && $user->role === UserRole::Manager && $value !== '') {
-            $managedSectorIds = Sector::where('manager_id', $user->id)->pluck('id')->map(fn ($id) => (string) $id)->all();
+            $managedSectorIds = array_map('strval', app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($user));
             if (! in_array((string) $value, $managedSectorIds, true)) {
                 $this->sectorFilter = '';
             }
@@ -152,9 +152,9 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
         $user = Auth::user();
         if ($user->role === UserRole::Manager) {
-            $managedSectors = Sector::where('manager_id', $user->id)->get();
-            if ($managedSectors->count() === 1) {
-                $this->sector_id = (string) $managedSectors->first()->id;
+            $managedSectorIds = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($user);
+            if (count($managedSectorIds) === 1) {
+                $this->sector_id = (string) $managedSectorIds[0];
             }
         }
 
@@ -183,9 +183,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $user = Auth::user();
 
         if ($user->role === UserRole::Manager) {
-            $isResponsible = Sector::where('id', $employee->sector_id)
-                ->where('manager_id', $user->id)
-                ->exists();
+            $isResponsible = app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($user, $employee->sector_id ? (int) $employee->sector_id : null);
 
             if (! $isResponsible) {
                 abort(403, 'Você não tem permissão para editar funcionários fora dos setores sob sua gestão.');
@@ -310,9 +308,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
         $user = Auth::user();
         if ($user->role === UserRole::Manager) {
-            $isResponsible = Sector::where('id', $this->sector_id)
-                ->where('manager_id', $user->id)
-                ->exists();
+            $isResponsible = app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($user, $this->sector_id !== '' ? (int) $this->sector_id : null);
 
             if (! $isResponsible) {
                 $this->addError('sector_id', 'Você só tem autorização para cadastrar/editar funcionários em setores onde você é o responsável.');
@@ -466,9 +462,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $user = Auth::user();
 
         if ($user->role === UserRole::Manager) {
-            $isResponsible = Sector::where('id', $employee->sector_id)
-                ->where('manager_id', $user->id)
-                ->exists();
+            $isResponsible = app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($user, $employee->sector_id ? (int) $employee->sector_id : null);
 
             if (! $isResponsible) {
                 abort(403, 'Você não tem permissão para excluir funcionários fora dos setores sob sua gestão.');
@@ -499,8 +493,9 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $query = Employee::with(['user', 'sector', 'workScheduleAssignments.workSchedule', 'workSchedule']);
 
         if ($isManager) {
-            $managedSectors = Sector::where('manager_id', $user->id)->orderBy('name')->get();
-            $managedSectorIds = $managedSectors->pluck('id')->toArray();
+            $scopeService = app(\App\Domain\Company\Services\SectorScopeService::class);
+            $managedSectors = $scopeService->managedSectorsQuery($user)->orderBy('name')->get();
+            $managedSectorIds = $managedSectors->pluck('id')->map(fn ($id) => (int) $id)->toArray();
             $query->whereIn('sector_id', $managedSectorIds);
 
             if ($this->sectorFilter !== '' && in_array((int) $this->sectorFilter, $managedSectorIds, true)) {

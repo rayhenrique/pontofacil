@@ -169,7 +169,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
         $user = Auth::user();
         if ($user->role === UserRole::Manager) {
-            $firstSector = Sector::where('manager_id', $user->id)->first();
+            $firstSector = $this->scopeService()->managedSectorsQuery($user)->orderBy('name')->first();
             if ($firstSector) {
                 $this->selected_sector_id = (string) $firstSector->id;
             }
@@ -1016,11 +1016,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->scopeService()->authorizeSchedules($user);
         $this->scopeService()->validateShiftFilters($user, $this->selectedSectorIdOrNull(), $this->selectedEmployeeIdOrNull());
 
-        $sectorsQuery = Sector::orderBy('name');
-        if ($isManager) {
-            $sectorsQuery->where('manager_id', $user->id);
-        }
-        $sectors = $sectorsQuery->get();
+        $sectors = $this->scopeService()->managedSectorsQuery($user)->orderBy('name')->get();
 
         $employeesQuery = Employee::with('user')->orderBy('id', 'desc');
         if ($this->selected_sector_id) {

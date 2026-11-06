@@ -436,10 +436,7 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
         });
 
         // Setores acessíveis pelo usuário
-        $sectorsQuery = Sector::query();
-        if ($user->role === UserRole::Manager) {
-            $sectorsQuery->where('manager_id', $user->id);
-        }
+        $sectorsQuery = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorsQuery($user);
         $availableSectors = $sectorsQuery->orderBy('name')->get();
 
         // Paginação da listagem (totais do cabeçalho sempre sobre o conjunto filtrado)

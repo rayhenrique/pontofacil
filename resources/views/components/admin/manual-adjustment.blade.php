@@ -81,7 +81,7 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
         $recentTreatments = TreatmentEvent::with(['employee.user', 'requester', 'approver'])
             ->where(function ($q) use ($actor) {
                 if ($actor->isManager()) {
-                    $managedIds = \App\Models\Sector::where('manager_id', $actor->id)->pluck('id');
+                    $managedIds = app(SectorScopeService::class)->managedSectorIds($actor);
                     $q->whereHas('employee', fn ($eq) => $eq->whereIn('sector_id', $managedIds));
                 } elseif (! $actor->isAdmin()) {
                     $q->where('requested_by', $actor->id);

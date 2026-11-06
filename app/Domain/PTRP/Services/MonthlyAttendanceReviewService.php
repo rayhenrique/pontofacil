@@ -11,7 +11,6 @@ use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
 use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
-use App\Models\Sector;
 use App\Models\ShiftAssignment;
 use App\Models\TreatmentEvent;
 use App\Models\User;
@@ -42,7 +41,7 @@ class MonthlyAttendanceReviewService
         $query = Employee::with(['user', 'sector.establishment', 'workSchedule']);
 
         if ($actor->role === UserRole::Manager) {
-            $managedSectorIds = Sector::where('manager_id', $actor->id)->pluck('id');
+            $managedSectorIds = $scopeService->managedSectorIds($actor);
             $query->whereIn('sector_id', $managedSectorIds);
         }
 

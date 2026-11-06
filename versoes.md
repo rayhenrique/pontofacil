@@ -1,6 +1,20 @@
 # Histórico de Versões (Changelog)
 
-## v2.6.23 (Atual)
+## v2.6.24 (Atual)
+- **Múltiplos Responsáveis por Setor e Impressão Isolada de QR Code Setorial:**
+  - **Múltiplos Gestores/Coordenadores por Setor (`sector_managers`):**
+    - Agora cada setor pode possuir zero, um ou múltiplos gestores/coordenadores responsáveis simultaneamente, e um mesmo gestor pode responder por vários setores.
+    - Migração automática e segura dos responsáveis já cadastrados em `sectors.manager_id`, preservando todos os vínculos existentes sem perda de dados.
+  - **Nova Interface de Seleção Múltipla em Gerenciar Setores (`admin.sectors`):**
+    - Substituição do seletor único pelo componente de seleção múltipla **Responsáveis pelo setor (opcional)**, exibindo todos os gestores vinculados com opção de adição/remoção individual, coluna **Responsáveis** e filtro de busca pelo nome de qualquer responsável.
+  - **Atualização Global do Escopo e Permissões Gerenciais (`SectorScopeService`):**
+    - Centralização das validações de escopo gerencial para reconhecer todos os responsáveis vinculados ao setor em Servidores, Horários & Escalas, Conferência Mensal, Relatórios, Solicitações de Tratamento, Folha de Ponto, Espelho de Ponto e Comprovantes, com revogação imediata de acesso ao remover um responsável.
+  - **Novo Menu "Meus Setores" para Gestores (`admin.my-sectors`):**
+    - Nova tela dedicada aos gestores/coordenadores para consultar os setores sob sua responsabilidade e visualizar ou imprimir o QR Code exclusivo de cada setor, sem expor configurações administrativas globais.
+  - **Impressão Isolada do Cartaz de QR Code do Setor (`sectors.print-qr`):**
+    - Correção da impressão do QR Code exclusivo do setor com layout isolado para folha A4 em orientação retrato (1 página), exibindo exclusivamente o cartaz institucional com o nome do setor em destaque, QR Code de alta definição e instruções para os colaboradores.
+
+## v2.6.23
 - **Aprimoramento e Consolidação do Plantonista Flexível 12x36 e Resolução de Análise Estática:**
   - **Identificação Robusta de Turnos e Transição Noturna:**
     - Refinamento das heurísticas de reconhecimento automático de turnos diurnos e noturnos no cálculo diário de jornada (`CalculateDailyJourneyAction`), assegurando correta detecção de batidas que cruzam a meia-noite e prevenção de falsas faltas em dias com escala flexível não iniciada.

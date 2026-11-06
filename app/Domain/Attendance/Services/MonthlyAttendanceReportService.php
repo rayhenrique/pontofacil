@@ -12,7 +12,6 @@ use App\Models\Employee;
 use App\Models\MonthlyAttendanceReportLog;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\PunchEvent;
-use App\Models\Sector;
 use App\Models\ShiftAssignment;
 use App\Models\TreatmentEvent;
 use App\Models\User;
@@ -40,13 +39,15 @@ class MonthlyAttendanceReportService
         $sectorId = ! empty($filters['sector_id']) ? (int) $filters['sector_id'] : null;
         $employeeId = ! empty($filters['employee_id']) ? (int) $filters['employee_id'] : null;
 
+        $scopeService = app(SectorScopeService::class);
+
         // Validação de Escopo / Permissão para Gestores
         $managedSectorIds = null;
         if ($actor->role === UserRole::Manager) {
-            $managedSectorIds = Sector::where('manager_id', $actor->id)->pluck('id')->all();
+            $managedSectorIds = $scopeService->managedSectorIds($actor);
         }
 
-        app(SectorScopeService::class)->validateReportFilters($actor, $establishmentId, $sectorId, $employeeId);
+        $scopeService->validateReportFilters($actor, $establishmentId, $sectorId, $employeeId);
 
         if ($isClosed) {
             return $this->resolveFromClosedSnapshots(

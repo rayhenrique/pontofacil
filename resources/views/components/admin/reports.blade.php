@@ -181,11 +181,7 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 
         // Carregar estabelecimentos e setores conforme permissão
         $establishments = Establishment::orderBy('name')->get();
-        $sectorsQuery = Sector::query();
-        if ($user->role === UserRole::Manager) {
-            $sectorsQuery->where('manager_id', $user->id);
-        }
-        $sectors = $sectorsQuery->orderBy('name')->get();
+        $sectors = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorsQuery($user)->orderBy('name')->get();
 
         $employeesQuery = Employee::with('user');
         if ($user->role === UserRole::Manager) {

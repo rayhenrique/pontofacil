@@ -1,10 +1,11 @@
 <?php
 
 use App\Domain\Company\Services\CurrentCompany;
+use App\Domain\Company\Services\SectorScopeService;
 use App\Http\Controllers\FiscalizacaoController;
 use App\Http\Controllers\MonthlyAttendanceReportController;
 use App\Http\Controllers\ReceiptController;
-use App\Models\Sector;
+use App\Http\Controllers\SectorQrCodeController;
 use App\Models\TreatmentEvent;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Facades\Auth;
@@ -57,6 +58,8 @@ Route::middleware('auth')->group(function () {
         Route::livewire('/shifts', 'admin.shifts-management')->name('shifts');
         Route::livewire('/monthly-review', 'admin.monthly-review')->name('monthly-review');
         Route::livewire('/reports', 'admin.reports')->name('reports');
+        Route::livewire('/my-sectors', 'admin.my-sectors')->name('my-sectors');
+        Route::get('/sectors/{sector}/qr-code/print', [SectorQrCodeController::class, 'print'])->name('sectors.qr-print');
         Route::get('/reports/consolidated-csv', [MonthlyAttendanceReportController::class, 'downloadCsv'])->name('reports.csv');
         Route::get('/reports/consolidated-pdf', [MonthlyAttendanceReportController::class, 'printPdf'])->name('reports.pdf');
         Route::post('/reports/dispatch/{logId}', [MonthlyAttendanceReportController::class, 'recordDispatch'])->name('reports.dispatch');
@@ -76,8 +79,8 @@ Route::middleware('auth')->group(function () {
         if ($user->isAdmin() || $user->isAuditor()) {
             $canView = true;
         } elseif ($user->isManager()) {
-            $managedSectorIds = Sector::where('manager_id', $user->id)->pluck('id');
-            if ($event->employee && $managedSectorIds->contains($event->employee->sector_id)) {
+            $empSectorId = $event->employee?->sector_id ? (int) $event->employee->sector_id : null;
+            if ($empSectorId && app(SectorScopeService::class)->canManageSector($user, $empSectorId)) {
                 $canView = true;
             }
         } elseif ($event->requested_by === $user->id || ($event->employee && $event->employee->user_id === $user->id)) {

@@ -87,7 +87,7 @@ class ManageTestDataCommand extends Command
             ]
         );
 
-        $sector->update(['manager_id' => $manager->id]);
+        $sector->syncManagers([$manager->id]);
 
         // 3. Criar Funcionário de Teste
         $employeeUser = User::updateOrCreate(

@@ -2,10 +2,10 @@
 
 namespace App\Domain\PTRP\Actions;
 
+use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Models\ClosedPeriod;
 use App\Models\MonthlyAttendanceReview;
-use App\Models\Sector;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
@@ -77,10 +77,9 @@ class CancelTreatmentEventAction
                 } elseif ($actor->isManager()) {
                     // Gestor pode cancelar a sua própria solicitação ou de colaboradores dos seus setores
                     if (! $isOwn) {
-                        $managedSectorIds = Sector::where('manager_id', $actor->id)->pluck('id');
-                        $empSectorId = $lockedEvent->employee?->sector_id;
+                        $empSectorId = $lockedEvent->employee?->sector_id ? (int) $lockedEvent->employee->sector_id : null;
 
-                        if (! $empSectorId || ! $managedSectorIds->contains($empSectorId)) {
+                        if (! app(SectorScopeService::class)->canManageSector($actor, $empSectorId)) {
                             throw new \DomainException('O Gestor Imediato só possui autorização para cancelar solicitações de colaboradores dos seus setores de gestão.');
                         }
                     }
@@ -108,10 +107,9 @@ class CancelTreatmentEventAction
                     }
 
                     // 2. Delimitação Setorial
-                    $managedSectorIds = Sector::where('manager_id', $actor->id)->pluck('id');
-                    $empSectorId = $lockedEvent->employee?->sector_id;
+                    $empSectorId = $lockedEvent->employee?->sector_id ? (int) $lockedEvent->employee->sector_id : null;
 
-                    if (! $empSectorId || ! $managedSectorIds->contains($empSectorId)) {
+                    if (! app(SectorScopeService::class)->canManageSector($actor, $empSectorId)) {
                         throw new \DomainException('O Gestor Imediato só possui autorização para reverter justificativas de colaboradores dos seus setores de gestão.');
                     }
                 } elseif (! $actor->isAdmin()) {

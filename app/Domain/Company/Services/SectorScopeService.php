@@ -9,6 +9,7 @@ use App\Models\Sector;
 use App\Models\ShiftAssignment;
 use App\Models\User;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Builder;
 
 class SectorScopeService
 {
@@ -19,11 +20,70 @@ class SectorScopeService
      */
     public function managedSectorIds(User $user): array
     {
-        if (! $user->isManager()) {
+        if (! $user->isManager() || $user->trashed()) {
             return [];
         }
 
-        return Sector::where('manager_id', $user->id)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        return Sector::query()
+            ->whereHas('managers', static fn (Builder $query): Builder => $query->where('users.id', $user->id))
+            ->pluck('sectors.id')
+            ->map(static fn (mixed $id): int => (int) $id)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Consulta Eloquent dos setores visíveis/gerenciáveis pelo usuário.
+     *
+     * @return Builder<Sector>
+     */
+    public function managedSectorsQuery(User $user): Builder
+    {
+        if ($user->trashed()) {
+            return Sector::query()->whereRaw('1 = 0');
+        }
+
+        if ($user->isAdmin()) {
+            return Sector::query();
+        }
+
+        if ($user->isManager()) {
+            return Sector::query()
+                ->whereHas('managers', static fn (Builder $query): Builder => $query->where('users.id', $user->id));
+        }
+
+        return Sector::query()->whereRaw('1 = 0');
+    }
+
+    /**
+     * Restringe uma consulta de colaboradores ao escopo gerencial do usuário.
+     *
+     * @param  Builder<Employee>|null  $query
+     * @return Builder<Employee>
+     */
+    public function scopeEmployeesQuery(User $user, ?Builder $query = null): Builder
+    {
+        $builder = $query ?? Employee::query();
+
+        if ($user->trashed()) {
+            return $builder->whereRaw('1 = 0');
+        }
+
+        if ($user->isAdmin()) {
+            return $builder;
+        }
+
+        if ($user->isManager()) {
+            $managedIds = $this->managedSectorIds($user);
+
+            if ($managedIds === []) {
+                return $builder->whereRaw('1 = 0');
+            }
+
+            return $builder->whereIn('sector_id', $managedIds);
+        }
+
+        return $builder->where('user_id', $user->id);
     }
 
     /**
@@ -31,6 +91,10 @@ class SectorScopeService
      */
     public function canManageSchedules(User $user): bool
     {
+        if ($user->trashed()) {
+            return false;
+        }
+
         return $user->isAdmin() || $user->isManager();
     }
 
@@ -40,11 +104,19 @@ class SectorScopeService
      */
     public function canManageScheduleModels(User $user): bool
     {
+        if ($user->trashed()) {
+            return false;
+        }
+
         return $user->isAdmin();
     }
 
     public function canManageSector(User $user, ?int $sectorId): bool
     {
+        if ($user->trashed()) {
+            return false;
+        }
+
         if ($user->isAdmin()) {
             return true;
         }
@@ -54,6 +126,24 @@ class SectorScopeService
         }
 
         return in_array($sectorId, $this->managedSectorIds($user), true);
+    }
+
+    /**
+     * Verifica se o usuário pode visualizar e imprimir o QR Code exclusivo do setor.
+     */
+    public function canViewSectorQrCode(User $user, Sector $sector): bool
+    {
+        return $this->canManageSector($user, (int) $sector->id);
+    }
+
+    /**
+     * @throws AuthorizationException
+     */
+    public function authorizeSectorQrCode(User $user, Sector $sector): void
+    {
+        if (! $this->canViewSectorQrCode($user, $sector)) {
+            throw new AuthorizationException('Acesso não autorizado.');
+        }
     }
 
     /**

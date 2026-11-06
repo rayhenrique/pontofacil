@@ -90,7 +90,7 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
         }
 
         if ($currentUser->role === UserRole::Manager) {
-            $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
+            $managedSectorIds = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($currentUser);
             $allowedUserIds = Employee::whereIn('sector_id', $managedSectorIds)->pluck('user_id');
 
             if (! $allowedUserIds->contains($targetUserId)) {
@@ -473,8 +473,7 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             if ($currentUser->isAdmin()) {
                 $canCancel = true;
             } elseif ($currentUser->isManager()) {
-                $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
-                $canCancel = $isOwn || ($treatment->employee && $managedSectorIds->contains($treatment->employee->sector_id));
+                $canCancel = $isOwn || ($treatment->employee && app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($currentUser, $treatment->employee->sector_id ? (int) $treatment->employee->sector_id : null));
             } elseif ($currentUser->isEmployee()) {
                 $canCancel = $isOwn;
             }
@@ -484,8 +483,7 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             } elseif ($currentUser->isManager()) {
                 $isOwn = ($treatment->employee && $treatment->employee->user_id === $currentUser->id);
                 if (! $isOwn) {
-                    $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
-                    $canRevoke = ($treatment->employee && $managedSectorIds->contains($treatment->employee->sector_id));
+                    $canRevoke = ($treatment->employee && app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($currentUser, $treatment->employee->sector_id ? (int) $treatment->employee->sector_id : null));
                 }
             }
         }
@@ -633,7 +631,7 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
                 });
 
             if ($isManager) {
-                $managedSectorIds = Sector::where('manager_id', $currentUser->id)->pluck('id');
+                $managedSectorIds = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorIds($currentUser);
                 $allowedIds = Employee::whereIn('sector_id', $managedSectorIds)->pluck('user_id')->push($currentUser->id);
                 $query->whereIn('id', $allowedIds);
             }

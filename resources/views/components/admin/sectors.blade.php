@@ -1,88 +1,194 @@
 <?php
 
-use Livewire\Component;
-use Livewire\Attributes\Layout;
-use Livewire\Attributes\Title;
+use App\Domain\Company\Services\SectorScopeService;
+use App\Enums\UserRole;
 use App\Models\Sector;
 use App\Models\User;
-use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Livewire\Attributes\Layout;
+use Livewire\Attributes\Title;
+use Livewire\Component;
 
 new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Component
 {
     public $sectorId = null;
+
     public $name = '';
+
     public $description = '';
+
     public $manager_id = '';
+
+    /** @var array<int, int|string> */
+    public array $manager_ids = [];
+
+    public string $selectedManagerToAdd = '';
+
     public $latitude = '';
+
     public $longitude = '';
+
     public $allowed_radius_meters = '';
+
     public $qr_code_hash = '';
+
     public bool $gps_enforcement_enabled = false;
-    
+
     public $showModal = false;
+
     public $showQrModal = false;
+
+    public ?int $selectedSectorId = null;
+
     public $selectedQrHash = '';
+
     public $selectedSectorName = '';
 
-    public function openCreateModal()
+    public function mount(): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+    }
+
+    public function openCreateModal(): void
+    {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
         $this->reset([
-            'sectorId', 'name', 'description', 'manager_id',
+            'sectorId', 'name', 'description', 'manager_id', 'manager_ids', 'selectedManagerToAdd',
             'latitude', 'longitude', 'allowed_radius_meters', 'qr_code_hash',
-            'gps_enforcement_enabled'
+            'gps_enforcement_enabled',
         ]);
         $this->showModal = true;
     }
 
-    public function openEditModal($id)
+    public function openEditModal($id): void
     {
-        $sector = Sector::findOrFail($id);
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
+        $sector = Sector::with('managers')->findOrFail($id);
         $this->sectorId = $sector->id;
         $this->name = $sector->name;
         $this->description = $sector->description ?? '';
-        $this->manager_id = $sector->manager_id ?? '';
-        $this->latitude = $sector->latitude !== null ? (string)$sector->latitude : '';
-        $this->longitude = $sector->longitude !== null ? (string)$sector->longitude : '';
-        $this->allowed_radius_meters = $sector->allowed_radius_meters !== null ? (string)$sector->allowed_radius_meters : '';
+        $this->manager_ids = $sector->managers->pluck('id')->map(static fn ($id): int => (int) $id)->values()->all();
+        $this->manager_id = '';
+        $this->selectedManagerToAdd = '';
+        $this->latitude = $sector->latitude !== null ? (string) $sector->latitude : '';
+        $this->longitude = $sector->longitude !== null ? (string) $sector->longitude : '';
+        $this->allowed_radius_meters = $sector->allowed_radius_meters !== null ? (string) $sector->allowed_radius_meters : '';
         $this->qr_code_hash = $sector->qr_code_hash ?? '';
         $this->gps_enforcement_enabled = (bool) ($sector->gps_enforcement_enabled ?? false);
         $this->showModal = true;
     }
 
-    public function generateSectorQrCode()
+    public function addManager($userId = null): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
+        $candidate = $userId ?? $this->selectedManagerToAdd;
+        if ($candidate === '' || $candidate === null) {
+            return;
+        }
+
+        $id = (int) $candidate;
+        $currentIds = array_map('intval', $this->manager_ids);
+
+        if ($id > 0 && ! in_array($id, $currentIds, true)) {
+            $currentIds[] = $id;
+            $this->manager_ids = array_values(array_unique($currentIds));
+        }
+
+        $this->selectedManagerToAdd = '';
+    }
+
+    public function removeManager(int $userId): void
+    {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
+        $this->manager_ids = array_values(array_filter(
+            array_map('intval', $this->manager_ids),
+            static fn (int $id): bool => $id !== $userId
+        ));
+        $this->manager_id = '';
+    }
+
+    public function toggleManager(int $userId): void
+    {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
+        $currentIds = array_map('intval', $this->manager_ids);
+        if (in_array($userId, $currentIds, true)) {
+            $this->removeManager($userId);
+        } else {
+            $this->addManager($userId);
+        }
+    }
+
+    public function generateSectorQrCode(): void
+    {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
         $this->qr_code_hash = Str::random(40);
     }
 
-    public function clearSectorQrCode()
+    public function clearSectorQrCode(): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
         $this->qr_code_hash = '';
     }
 
-    public function clearSectorLocation()
+    public function clearSectorLocation(): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
         $this->latitude = '';
         $this->longitude = '';
         $this->allowed_radius_meters = '';
         $this->gps_enforcement_enabled = false;
     }
 
-    public function openQrModal($id)
+    public function openQrModal($id): void
     {
+        $user = Auth::user();
+        abort_unless($user !== null, 401);
+
         $sector = Sector::findOrFail($id);
+        abort_unless(app(SectorScopeService::class)->canViewSectorQrCode($user, $sector), 403);
+        abort_unless($sector->hasCustomQrCode(), 404);
+
+        $this->selectedSectorId = (int) $sector->id;
         $this->selectedSectorName = $sector->name;
         $this->selectedQrHash = $sector->qr_code_hash ?? '';
         $this->showQrModal = true;
         $this->dispatch('render-sector-qr', hash: $this->selectedQrHash);
     }
 
-    public function save()
+    public function save(): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
+        if ($this->manager_ids === [] && $this->manager_id !== '' && $this->manager_id !== null) {
+            $this->manager_ids = [(int) $this->manager_id];
+        }
+
+        $this->manager_ids = array_values(array_unique(array_filter(
+            array_map(static fn (mixed $id): int => (int) $id, $this->manager_ids),
+            static fn (int $id): bool => $id > 0
+        )));
+
         $rules = [
             'name' => ['required', 'string', 'max:255', Rule::unique('sectors', 'name')->ignore($this->sectorId)],
             'description' => 'nullable|string|max:255',
-            'manager_id' => 'nullable|exists:users,id',
+            'manager_ids' => ['nullable', 'array'],
+            'manager_ids.*' => [
+                'integer',
+                'distinct',
+                Rule::exists('users', 'id')
+                    ->whereNull('deleted_at')
+                    ->where('role', UserRole::Manager->value),
+            ],
             'latitude' => 'nullable|numeric|between:-90,90',
             'longitude' => 'nullable|numeric|between:-180,180',
             'allowed_radius_meters' => 'nullable|integer|min:10|max:10000',
@@ -97,56 +203,66 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
         }
 
         $this->validate($rules, [
+            'manager_ids.*.exists' => 'Um ou mais usuários selecionados não existem ou não possuem perfil de Gestor elegível.',
             'latitude.required' => 'Para exigir localização (trava de GPS), é obrigatório configurar uma Latitude válida.',
             'longitude.required' => 'Para exigir localização (trava de GPS), é obrigatório configurar uma Longitude válida.',
             'allowed_radius_meters.required' => 'Para exigir localização (trava de GPS), é obrigatório configurar um Raio permitido válido (mínimo de 10 metros).',
         ]);
 
+        $primaryManagerId = $this->manager_ids[0] ?? null;
+
         $data = [
             'name' => $this->name,
             'description' => $this->description,
-            'manager_id' => $this->manager_id ?: null,
+            'manager_id' => $primaryManagerId,
             'latitude' => ($this->latitude !== '' && $this->latitude !== null) ? $this->latitude : null,
             'longitude' => ($this->longitude !== '' && $this->longitude !== null) ? $this->longitude : null,
-            'allowed_radius_meters' => ($this->allowed_radius_meters !== '' && $this->allowed_radius_meters !== null) ? (int)$this->allowed_radius_meters : null,
+            'allowed_radius_meters' => ($this->allowed_radius_meters !== '' && $this->allowed_radius_meters !== null) ? (int) $this->allowed_radius_meters : null,
             'qr_code_hash' => $this->qr_code_hash ?: null,
             'gps_enforcement_enabled' => (bool) $this->gps_enforcement_enabled,
         ];
 
         if ($this->sectorId) {
-            Sector::findOrFail($this->sectorId)->update($data);
+            $sector = Sector::findOrFail($this->sectorId);
+            $sector->update($data);
+            $sector->syncManagers($this->manager_ids);
+
             session()->flash('message', 'Setor atualizado com sucesso.');
             $this->dispatch('app-modal-alert', [
                 'type' => 'success',
                 'title' => 'Setor Atualizado!',
-                'message' => 'As informações e regras do setor foram atualizadas com sucesso.'
+                'message' => 'As informações e regras do setor foram atualizadas com sucesso.',
             ]);
         } else {
-            Sector::create($data);
+            $sector = Sector::create($data);
+            $sector->syncManagers($this->manager_ids);
+
             session()->flash('message', 'Setor criado com sucesso.');
             $this->dispatch('app-modal-alert', [
                 'type' => 'success',
                 'title' => 'Setor Cadastrado!',
-                'message' => 'O novo setor foi registrado com sucesso.'
+                'message' => 'O novo setor foi registrado com sucesso.',
             ]);
         }
 
         $this->reset([
-            'sectorId', 'name', 'description', 'manager_id',
+            'sectorId', 'name', 'description', 'manager_id', 'manager_ids', 'selectedManagerToAdd',
             'latitude', 'longitude', 'allowed_radius_meters', 'qr_code_hash',
-            'gps_enforcement_enabled'
+            'gps_enforcement_enabled',
         ]);
         $this->showModal = false;
     }
 
-    public function delete($id)
+    public function delete($id): void
     {
+        abort_unless(Auth::user()?->isAdmin(), 403);
+
         Sector::findOrFail($id)->delete();
         session()->flash('message', 'Setor removido.');
         $this->dispatch('app-modal-alert', [
             'type' => 'info',
             'title' => 'Setor Removido',
-            'message' => 'O setor foi excluído com sucesso.'
+            'message' => 'O setor foi excluído com sucesso.',
         ]);
     }
 
@@ -157,23 +273,27 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
         $this->search = '';
     }
 
-    public function with()
+    public function with(): array
     {
-        $query = Sector::with('manager')->orderBy('name');
+        $query = Sector::with(['managers', 'establishment'])->orderBy('name');
         if (! empty(trim($this->search))) {
-            $term = '%' . trim($this->search) . '%';
-            $query->where(function ($q) use ($term) {
+            $term = '%'.trim($this->search).'%';
+            $query->where(function ($q) use ($term): void {
                 $q->where('name', 'like', $term)
                     ->orWhere('description', 'like', $term)
-                    ->orWhereHas('manager', function ($mq) use ($term) {
-                        $mq->where('name', 'like', $term);
+                    ->orWhereHas('managers', function ($mq) use ($term): void {
+                        $mq->where('users.name', 'like', $term);
                     });
             });
         }
 
+        $eligibleManagers = User::where('role', UserRole::Manager)
+            ->orderBy('name')
+            ->get();
+
         return [
             'sectors' => $query->get(),
-            'users' => User::orderBy('name')->get(),
+            'eligibleManagers' => $eligibleManagers,
         ];
     }
 };
@@ -184,14 +304,14 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
             <div>
                 <h2 class="text-xl sm:text-2xl font-bold text-gray-900">Gerenciar Setores</h2>
-                <p class="text-xs sm:text-sm text-gray-500 mt-0.5">Departamentos, áreas organizacionais e regras híbridas de ponto (GPS e QR Code)</p>
+                <p class="text-xs sm:text-sm text-gray-500 mt-0.5">Departamentos, áreas organizacionais, múltiplos responsáveis e regras híbridas de ponto (GPS e QR Code)</p>
             </div>
             <button wire:click="openCreateModal" class="w-full sm:w-auto inline-flex items-center justify-center px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 text-sm font-semibold shadow-sm transition">
                 <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
                 Adicionar Setor
             </button>
         </div>
-        
+
         @if (session()->has('message'))
             <div class="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800 text-sm font-medium">
                 {{ session('message') }}
@@ -284,20 +404,29 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                         @endif
                     </div>
 
-                    <div class="text-xs text-gray-600 flex items-center gap-2">
-                        <span class="font-medium text-gray-500">Responsável:</span>
-                        @if($sector->manager)
-                            <span class="font-semibold text-gray-800">{{ $sector->manager->name }} ({{ $sector->manager->role->label() }})</span>
+                    <div class="text-xs text-gray-600">
+                        <span class="font-medium text-gray-500 block mb-1">Responsáveis:</span>
+                        @if($sector->managers->isNotEmpty())
+                            <div class="flex flex-wrap gap-1.5">
+                                @foreach($sector->managers as $manager)
+                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-100 text-indigo-800">
+                                        {{ $manager->name }} ({{ $manager->role->label() }})
+                                    </span>
+                                @endforeach
+                            </div>
                         @else
                             <span class="text-gray-400 italic">Não definido</span>
                         @endif
                     </div>
 
-                    <div class="flex items-center justify-end gap-2 pt-2 border-t border-gray-200">
+                    <div class="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-200">
                         @if($sector->hasCustomQrCode())
                             <button wire:click="openQrModal({{ $sector->id }})" type="button" class="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-indigo-700 bg-white border border-gray-300 rounded-lg shadow-2xs hover:bg-gray-50 min-h-[44px]">
                                 Ver QR
                             </button>
+                            <a href="{{ route('admin.sectors.qr-print', ['sector' => $sector->id, 'print' => 1]) }}" target="_blank" rel="noopener" class="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg shadow-2xs hover:bg-indigo-100 min-h-[44px]">
+                                Imprimir QR
+                            </a>
                         @endif
                         <button wire:click="openEditModal({{ $sector->id }})" type="button" class="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-indigo-700 bg-white border border-gray-300 rounded-lg shadow-2xs hover:bg-gray-50 min-h-[44px]">
                             Editar
@@ -331,7 +460,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                         <th scope="col" class="px-4 sm:px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">ID</th>
                         <th scope="col" class="px-4 sm:px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Nome</th>
                         <th scope="col" class="px-4 sm:px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Regra de Validação</th>
-                        <th scope="col" class="px-4 sm:px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Responsável</th>
+                        <th scope="col" class="px-4 sm:px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Responsáveis</th>
                         <th scope="col" class="px-4 sm:px-6 py-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wider">Ações</th>
                     </tr>
                 </thead>
@@ -385,11 +514,15 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                                     @endif
                                 </div>
                             </td>
-                            <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                                @if($sector->manager)
-                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-100 text-indigo-800">
-                                        {{ $sector->manager->name }} ({{ $sector->manager->role->label() }})
-                                    </span>
+                            <td class="px-4 sm:px-6 py-4 text-sm text-gray-500">
+                                @if($sector->managers->isNotEmpty())
+                                    <div class="flex flex-wrap gap-1.5 max-w-md">
+                                        @foreach($sector->managers as $manager)
+                                            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-100 text-indigo-800">
+                                                {{ $manager->name }} ({{ $manager->role->label() }})
+                                            </span>
+                                        @endforeach
+                                    </div>
                                 @else
                                     <span class="text-gray-400 italic">Não definido</span>
                                 @endif
@@ -397,6 +530,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                             <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                 @if($sector->hasCustomQrCode())
                                     <button wire:click="openQrModal({{ $sector->id }})" class="text-indigo-600 hover:text-indigo-900 font-medium mr-3 min-h-[44px] inline-flex items-center">Ver QR</button>
+                                    <a href="{{ route('admin.sectors.qr-print', ['sector' => $sector->id, 'print' => 1]) }}" target="_blank" rel="noopener" class="text-indigo-600 hover:text-indigo-900 font-medium mr-3 min-h-[44px] inline-flex items-center">Imprimir QR</a>
                                 @endif
                                 <button wire:click="openEditModal({{ $sector->id }})" class="text-indigo-600 hover:text-indigo-900 font-medium mr-3 min-h-[44px] inline-flex items-center">Editar</button>
                                 <button type="button" @click="confirmDeleteSector({{ $sector->id }}, '{{ addslashes($sector->name) }}')" class="text-red-600 hover:text-red-900 font-medium min-h-[44px] inline-flex items-center">Excluir</button>
@@ -444,22 +578,67 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                                 <input type="text" wire:model="name" class="block w-full px-3 py-2.5 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" required placeholder="Ex: Tecnologia da Informação ou Filial Ponta Verde">
                                 @error('name') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                             </div>
-                            
+
                             <div>
                                 <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Descrição <span class="text-gray-400 font-normal lowercase">(opcional)</span></label>
                                 <textarea wire:model="description" rows="2" class="block w-full px-3 py-2.5 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" placeholder="Breve resumo sobre o departamento ou filial"></textarea>
                                 @error('description') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                             </div>
-                            
-                            <div>
-                                <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Responsável do Setor <span class="text-gray-400 font-normal lowercase">(opcional)</span></label>
-                                <select wire:model="manager_id" class="block w-full px-3 py-2.5 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white">
-                                    <option value="">Selecione um responsável</option>
-                                    @foreach($users as $user)
-                                        <option value="{{ $user->id }}">{{ $user->name }} ({{ $user->role->label() }})</option>
-                                    @endforeach
-                                </select>
-                                @error('manager_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
+
+                            <!-- Seleção Múltipla de Responsáveis pelo Setor -->
+                            <div class="rounded-xl border border-gray-200 bg-gray-50/70 p-4 space-y-3">
+                                <div>
+                                    <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider">
+                                        Responsáveis pelo setor (opcional)
+                                    </label>
+                                    <p class="text-[11px] text-gray-500 mt-0.5">
+                                        Selecione um ou mais gestores/coordenadores que responderão por este setor.
+                                    </p>
+                                </div>
+
+                                @php
+                                    $selectedIdsInt = array_map('intval', $manager_ids);
+                                    $selectedManagerModels = $eligibleManagers->filter(fn ($u) => in_array((int) $u->id, $selectedIdsInt, true));
+                                    $availableToAdd = $eligibleManagers->reject(fn ($u) => in_array((int) $u->id, $selectedIdsInt, true));
+                                @endphp
+
+                                <!-- Lista de selecionados com botão de remoção individual -->
+                                <div class="min-h-[38px] p-2.5 bg-white border border-gray-200 rounded-xl flex flex-wrap gap-2 items-center">
+                                    @forelse($selectedManagerModels as $selectedManager)
+                                        <span wire:key="selected-manager-{{ $selectedManager->id }}" class="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                            <span>{{ $selectedManager->name }} ({{ $selectedManager->role->label() }})</span>
+                                            <button type="button"
+                                                    wire:click="removeManager({{ $selectedManager->id }})"
+                                                    title="Remover {{ $selectedManager->name }}"
+                                                    aria-label="Remover {{ $selectedManager->name }}"
+                                                    class="inline-flex items-center justify-center w-5 h-5 rounded-full text-indigo-600 hover:bg-indigo-200 hover:text-indigo-900 transition">
+                                                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                            </button>
+                                        </span>
+                                    @empty
+                                        <span class="text-xs text-gray-400 italic">Nenhum responsável selecionado (setor sem responsável vinculado).</span>
+                                    @endforelse
+                                </div>
+
+                                <!-- Seletor para adicionar gestores -->
+                                <div class="flex flex-col sm:flex-row gap-2">
+                                    <select wire:model="selectedManagerToAdd"
+                                            aria-label="Selecionar gestor para adicionar ao setor"
+                                            class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                        <option value="">Adicionar gestor responsável...</option>
+                                        @foreach($availableToAdd as $managerOption)
+                                            <option value="{{ $managerOption->id }}">{{ $managerOption->name }} ({{ $managerOption->role->label() }})</option>
+                                        @endforeach
+                                    </select>
+                                    <button type="button"
+                                            wire:click="addManager"
+                                            class="inline-flex items-center justify-center px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold whitespace-nowrap shadow-2xs transition">
+                                        Adicionar Responsável
+                                    </button>
+                                </div>
+
+                                @error('manager_ids') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
+                                @error('manager_ids.*') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                             </div>
 
                             <!-- Seção de Estrutura Híbrida Inteligente (Fallback) -->
@@ -570,7 +749,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                                     </div>
                                 </div>
                             </div>
-                            
+
                             <div class="mt-5 sm:mt-6 flex flex-col-reverse sm:flex-row sm:justify-end gap-3 border-t pt-4">
                                 <button type="button" wire:click="$set('showModal', false)" class="w-full sm:w-auto inline-flex justify-center rounded-xl border border-gray-300 px-4 py-2.5 bg-white text-sm font-semibold text-gray-700 hover:bg-gray-50">
                                     Cancelar
@@ -598,15 +777,15 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                     QR Code do Setor: {{ $selectedSectorName }}
                 </h3>
                 <p class="text-xs text-gray-500 mb-4">Fixe este QR Code no departamento ou filial para registro de ponto exclusivo deste setor.</p>
-                
+
                 <div id="sector-print-area" class="flex flex-col items-center p-6 bg-gray-50 border border-gray-200 rounded-2xl text-center mb-5">
                     <div class="mb-3">
                         <span class="text-sm font-bold text-gray-900 tracking-tight">PontoFácil • {{ $selectedSectorName }}</span>
                         <p class="text-xs text-gray-500">Ponto Eletrônico por Setor</p>
                     </div>
-                    
+
                     <canvas id="sector-qr-canvas" class="rounded-xl shadow-xs bg-white p-3 border border-gray-200"></canvas>
-                    
+
                     <div class="mt-4 max-w-[260px]">
                         <p class="text-xs text-gray-400 font-mono break-all">{{ $selectedQrHash }}</p>
                         <p class="text-xs text-indigo-700 font-semibold mt-2">Exclusivo para colaboradores deste setor</p>
@@ -617,12 +796,17 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                     <button type="button" wire:click="$set('showQrModal', false)" class="w-full sm:w-auto px-4 py-2.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-xl transition">
                         Fechar
                     </button>
-                    <button type="button" @click="printSectorQr()" class="w-full sm:w-auto inline-flex items-center justify-center px-4 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition">
-                        <svg class="w-4 h-4 mr-1.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M6.72 13.829c-.24-1.076-.672-2.152-1.34-3.08-1.528-2.122-4.004-3.52-6.88-3.749m12.35 15.029v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 15.75v6.75m15 0v-6.75a2.25 2.25 0 0 0-2.25-2.25H16.5m3.75 9H3.75" />
-                        </svg>
-                        Imprimir QR Code
-                    </button>
+                    @if($selectedSectorId)
+                        <a href="{{ route('admin.sectors.qr-print', ['sector' => $selectedSectorId, 'print' => 1]) }}"
+                           target="_blank"
+                           rel="noopener"
+                           class="w-full sm:w-auto inline-flex items-center justify-center px-4 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition">
+                            <svg class="w-4 h-4 mr-1.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M6.72 13.829c-.24-1.076-.672-2.152-1.34-3.08-1.528-2.122-4.004-3.52-6.88-3.749m12.35 15.029v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 15.75v6.75m15 0v-6.75a2.25 2.25 0 0 0-2.25-2.25H16.5m3.75 9H3.75" />
+                            </svg>
+                            Imprimir QR Code
+                        </a>
+                    @endif
                 </div>
             </div>
         </div>
@@ -681,10 +865,6 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Setores')] class extends Compone
                             if (error) console.error('Erro ao renderizar QR Code do setor:', error);
                         });
                     });
-                },
-
-                printSectorQr() {
-                    window.print();
                 }
             }));
         });

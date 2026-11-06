@@ -2,8 +2,8 @@
 
 namespace App\Domain\PTRP\Actions;
 
+use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
-use App\Models\Sector;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Illuminate\Support\Facades\Log;
@@ -35,10 +35,9 @@ class RejectTreatmentEventAction
             }
 
             // 2. Delimitação Territorial/Setorial: Gestor só decide sobre colaboradores dos seus setores
-            $managedSectorIds = Sector::where('manager_id', $rejectedBy->id)->pluck('id');
-            $employeeSectorId = $event->employee?->sector_id;
+            $employeeSectorId = $event->employee?->sector_id ? (int) $event->employee->sector_id : null;
 
-            if (! $employeeSectorId || ! $managedSectorIds->contains($employeeSectorId)) {
+            if (! app(SectorScopeService::class)->canManageSector($rejectedBy, $employeeSectorId)) {
                 throw new \DomainException('O Gestor Imediato só possui autorização para recusar solicitações de colaboradores dos seus setores de gestão.');
             }
         } elseif (! $rejectedBy->isAdmin()) {
