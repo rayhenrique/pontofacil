@@ -12,6 +12,8 @@
     - Pré-carregamento unificado de escalas e tratamentos aprovados de dias adjacentes (`prevDaySchedule`, `prevDayTreatments`, `nextDayTreatments`) em `DailyJourneyPrefetch` e `MonthlyBatchContext`, reduzindo em ~98% o volume de queries por página, acompanhado de novos índices em `employees (sector_id, id)`, `users (name)` e `shift_assignments (employee_id, start_at_local, end_at_local)`.
   - **Preservação da Validação Global de Fechamento:**
     - O fechamento formal da competência (`CloseMonthlyPeriodAction`) permanece global para toda a empresa e é validado sob demanda no momento da tentativa de fechamento.
+  - **Refinamento de Tipagem e Análise Estática (`MonthlyBatchContext`):**
+    - Modularização do cálculo de fingerprint normativo mensal e padronização de anotações PHPDoc nos modelos `CalendarEvent` e `WorkTimeSettlementPolicy`.
 
 ## v2.6.24
 - **Múltiplos Responsáveis por Setor e Impressão Isolada de QR Code Setorial:**

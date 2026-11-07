@@ -80,7 +80,7 @@ class MonthlyBatchContext
     /** @var array<int|string, array<string, Collection>> */
     protected array $legacyByUserDate = [];
 
-    /** @var array<int, Collection<int, WorkScheduleAssignment>> */
+    /** @var array<int, array<int, WorkScheduleAssignment>> */
     protected array $assignmentsByEmployee = [];
 
     /** @var array<int, WorkSchedule> */
@@ -416,6 +416,8 @@ class MonthlyBatchContext
      */
     public function fingerprintFor(Employee $employee): string
     {
+        [$scheduleIds, $profileIds, $policyKeys] = $this->collectMonthlyNormativeScope($employee);
+
         $payload = [
             'competence' => sprintf('%04d-%02d', $this->year, $this->month),
             'employee' => [
@@ -426,30 +428,32 @@ class MonthlyBatchContext
                     ? $employee->legal_regime->value
                     : $employee->legal_regime,
             ],
-            'assignments' => [],
-            'schedules' => [],
-            'shifts' => [],
-            'punches' => [],
-            'legacy_entries' => [],
-            'treatments' => [],
-            'calendar_events' => [],
-            'rule_profiles' => [],
-            'settlement_policies' => [],
+            'assignments' => $this->buildAssignmentsFingerprint($employee),
+            'schedules' => $this->buildSchedulesFingerprint($scheduleIds),
+            'shifts' => $this->buildShiftsFingerprint($employee),
+            'punches' => $this->buildPunchesFingerprint($employee),
+            'legacy_entries' => $this->buildLegacyEntriesFingerprint($employee),
+            'treatments' => $this->buildTreatmentsFingerprint($employee),
+            'calendar_events' => $this->buildCalendarEventsFingerprint($employee),
+            'rule_profiles' => $this->buildRuleProfilesFingerprint($profileIds),
+            'settlement_policies' => $this->buildSettlementPoliciesFingerprint($policyKeys),
         ];
 
-        foreach ($this->assignmentsByEmployee[$employee->id] ?? [] as $assignment) {
-            $payload['assignments'][] = [
-                'id' => $assignment->id,
-                'work_schedule_id' => $assignment->work_schedule_id,
-                'effective_from' => $assignment->effective_from->format('Y-m-d'),
-                'effective_until' => $assignment->effective_until?->format('Y-m-d'),
-            ];
-        }
-        usort($payload['assignments'], fn ($a, $b) => $a['id'] <=> $b['id']);
+        return hash('sha256', json_encode(
+            $this->canonicalize($payload),
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+        ));
+    }
 
+    /**
+     * @return array{0: array<int, bool>, 1: array<int, bool>, 2: array<string, WorkTimeSettlementPolicy>}
+     */
+    protected function collectMonthlyNormativeScope(Employee $employee): array
+    {
         $scheduleIds = [];
         $profileIds = [];
         $policyKeys = [];
+
         for ($d = 1; $d <= $this->daysInMonth; $d++) {
             $date = Carbon::createFromDate($this->year, $this->month, $d);
             $schedule = $this->scheduleFor($employee, $date);
@@ -464,12 +468,41 @@ class MonthlyBatchContext
             $policyKeys[$this->settlementPolicyKey($policy)] = $policy;
         }
 
+        return [$scheduleIds, $profileIds, $policyKeys];
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildAssignmentsFingerprint(Employee $employee): array
+    {
+        $rows = [];
+        foreach ($this->assignmentsByEmployee[$employee->id] ?? [] as $assignment) {
+            $rows[] = [
+                'id' => $assignment->id,
+                'work_schedule_id' => $assignment->work_schedule_id,
+                'effective_from' => $assignment->effective_from->format('Y-m-d'),
+                'effective_until' => $assignment->effective_until?->format('Y-m-d'),
+            ];
+        }
+        usort($rows, fn ($a, $b) => $a['id'] <=> $b['id']);
+
+        return $rows;
+    }
+
+    /**
+     * @param  array<int, bool>  $scheduleIds
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildSchedulesFingerprint(array $scheduleIds): array
+    {
+        $rows = [];
         foreach (array_keys($scheduleIds) as $scheduleId) {
             $schedule = $this->schedulesById[$scheduleId] ?? null;
             if ($schedule === null) {
                 continue;
             }
-            $payload['schedules'][] = [
+            $rows[] = [
                 'id' => $schedule->id,
                 'modality' => $schedule->modality?->value ?? (string) $schedule->modality,
                 'expected_daily_minutes' => (int) $schedule->expected_daily_minutes,
@@ -482,10 +515,19 @@ class MonthlyBatchContext
                 'cycle_data' => $schedule->cycle_data ?? [],
             ];
         }
-        usort($payload['schedules'], fn ($a, $b) => $a['id'] <=> $b['id']);
+        usort($rows, fn ($a, $b) => $a['id'] <=> $b['id']);
 
+        return $rows;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildShiftsFingerprint(Employee $employee): array
+    {
+        $rows = [];
         foreach ($this->allShiftsByEmployee[$employee->id] ?? [] as $shift) {
-            $payload['shifts'][] = [
+            $rows[] = [
                 'id' => $shift->id,
                 'work_schedule_id' => $shift->work_schedule_id,
                 'start_at_utc' => $shift->start_at_utc->format('Y-m-d H:i:s'),
@@ -503,8 +545,16 @@ class MonthlyBatchContext
                 'crosses_midnight' => (bool) $shift->crosses_midnight,
             ];
         }
-        usort($payload['shifts'], fn ($a, $b) => $a['id'] <=> $b['id']);
+        usort($rows, fn ($a, $b) => $a['id'] <=> $b['id']);
 
+        return $rows;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildPunchesFingerprint(Employee $employee): array
+    {
         $punchRows = [];
         foreach ($this->punchesByEmployeeDate[$employee->id] ?? [] as $collection) {
             foreach ($collection as $punch) {
@@ -519,8 +569,15 @@ class MonthlyBatchContext
             }
         }
         usort($punchRows, fn ($a, $b) => [$a['occurred_at_local'], $a['id']] <=> [$b['occurred_at_local'], $b['id']]);
-        $payload['punches'] = $punchRows;
 
+        return $punchRows;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildLegacyEntriesFingerprint(Employee $employee): array
+    {
         $legacyRows = [];
         if ($employee->user_id !== null) {
             foreach ($this->legacyByUserDate[$employee->user_id] ?? [] as $collection) {
@@ -534,8 +591,15 @@ class MonthlyBatchContext
             }
         }
         usort($legacyRows, fn ($a, $b) => [$a['timestamp'], $a['id']] <=> [$b['timestamp'], $b['id']]);
-        $payload['legacy_entries'] = $legacyRows;
 
+        return $legacyRows;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildTreatmentsFingerprint(Employee $employee): array
+    {
         $treatmentRows = [];
         foreach ($this->treatmentsByEmployeeDate[$employee->id] ?? [] as $collection) {
             foreach ($collection as $treatment) {
@@ -553,8 +617,15 @@ class MonthlyBatchContext
             }
         }
         ksort($treatmentRows);
-        $payload['treatments'] = array_values($treatmentRows);
 
+        return array_values($treatmentRows);
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildCalendarEventsFingerprint(Employee $employee): array
+    {
         $eventIds = [];
         $establishment = $this->establishmentFor($employee);
         for ($d = 1; $d <= $this->daysInMonth; $d++) {
@@ -564,8 +635,10 @@ class MonthlyBatchContext
             }
         }
         ksort($eventIds);
+
+        $rows = [];
         foreach ($eventIds as $event) {
-            $payload['calendar_events'][] = [
+            $rows[] = [
                 'id' => $event->id,
                 'event_date' => $event->event_date->format('Y-m-d'),
                 'type' => $event->type?->value ?? (string) $event->type,
@@ -581,12 +654,22 @@ class MonthlyBatchContext
             ];
         }
 
+        return $rows;
+    }
+
+    /**
+     * @param  array<int, bool>  $profileIds
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildRuleProfilesFingerprint(array $profileIds): array
+    {
+        $rows = [];
         foreach (array_keys($profileIds) as $profileId) {
             $profile = $this->allRuleProfiles->firstWhere('id', $profileId);
             if ($profile === null) {
                 continue;
             }
-            $payload['rule_profiles'][] = [
+            $rows[] = [
                 'id' => $profile->id,
                 'code' => $profile->code,
                 'version' => $profile->version,
@@ -599,17 +682,24 @@ class MonthlyBatchContext
                 'configuration' => $profile->configuration ?? [],
             ];
         }
-        usort($payload['rule_profiles'], fn ($a, $b) => $a['id'] <=> $b['id']);
+        usort($rows, fn ($a, $b) => $a['id'] <=> $b['id']);
 
+        return $rows;
+    }
+
+    /**
+     * @param  array<string, WorkTimeSettlementPolicy>  $policyKeys
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildSettlementPoliciesFingerprint(array $policyKeys): array
+    {
+        $rows = [];
         foreach ($policyKeys as $policy) {
-            $payload['settlement_policies'][] = $this->settlementPolicyFingerprint($policy);
+            $rows[] = $this->settlementPolicyFingerprint($policy);
         }
-        usort($payload['settlement_policies'], fn ($a, $b) => json_encode($a) <=> json_encode($b));
+        usort($rows, fn ($a, $b) => json_encode($a) <=> json_encode($b));
 
-        return hash('sha256', json_encode(
-            $this->canonicalize($payload),
-            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
-        ));
+        return $rows;
     }
 
     /**
@@ -780,6 +870,7 @@ class MonthlyBatchContext
             return;
         }
 
+        /** @var Collection<int, WorkScheduleAssignment> $assignments */
         $assignments = WorkScheduleAssignment::with('workSchedule')
             ->whereIn('employee_id', $employeeIds)
             ->orderBy('effective_from', 'asc')
@@ -794,11 +885,14 @@ class MonthlyBatchContext
         }
         $scheduleIds = array_values(array_unique(array_filter($scheduleIds)));
 
-        $this->schedulesById = $scheduleIds
-            ? WorkSchedule::whereIn('id', $scheduleIds)->get()->keyBy(fn (WorkSchedule $schedule) => $schedule->id)->all()
+        /** @var array<int, WorkSchedule> $schedulesById */
+        $schedulesById = $scheduleIds
+            ? WorkSchedule::whereIn('id', $scheduleIds)->get()->keyBy('id')->all()
             : [];
+        $this->schedulesById = $schedulesById;
 
         foreach ($assignments as $assignment) {
+            /** @var WorkScheduleAssignment $assignment */
             $this->assignmentsByEmployee[$assignment->employee_id][] = $assignment;
         }
     }

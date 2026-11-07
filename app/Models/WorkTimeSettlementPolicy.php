@@ -12,6 +12,11 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * @property Carbon|null $effective_from
+ * @property Carbon|null $effective_until
+ * @property Carbon|null $approved_at
+ */
 class WorkTimeSettlementPolicy extends Model
 {
     protected $fillable = [
