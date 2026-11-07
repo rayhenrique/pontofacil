@@ -74,6 +74,9 @@ class MonthlyBatchContext
     /** @var array<int, array<string, Collection>> */
     protected array $treatmentsByEmployeeDate = [];
 
+    /** @var array<int, array<string, Collection>> */
+    protected array $rangeTreatmentsByEmployeeDate = [];
+
     /** @var array<int|string, array<string, Collection>> */
     protected array $legacyByUserDate = [];
 
@@ -207,8 +210,11 @@ class MonthlyBatchContext
                 : collect(),
             neighborsResolved: true,
             prevShift: $this->prevShiftFor($employee, $prevStr),
+            prevDaySchedule: $this->scheduleFor($employee, $date->copy()->subDay()),
             prevDayPunches: $prevPunches,
             nextDayPunches: $nextPunches,
+            prevDayTreatments: $this->rangeTreatmentsByEmployeeDate[$employee->id][$prevStr] ?? collect(),
+            nextDayTreatments: $this->rangeTreatmentsByEmployeeDate[$employee->id][$nextStr] ?? collect(),
             calendarEvents: $this->calendarEventsFor($establishment, $dateStr),
         );
     }
@@ -724,7 +730,7 @@ class MonthlyBatchContext
         $this->preloadShifts($employeeIds, $rangeStart, $rangeEnd);
         $this->preloadSchedules($employeeIds);
         $this->preloadPunches($employeeIds, $userIds, $rangeStart, $rangeEnd);
-        $this->preloadTreatments($employeeIds);
+        $this->preloadTreatments($employeeIds, $rangeStart, $rangeEnd);
         $this->preloadLegacyEntries($userIds, $rangeStart, $rangeEnd);
         $this->preloadRuleProfiles();
         $this->preloadSettlementPolicies();
@@ -854,24 +860,31 @@ class MonthlyBatchContext
         }
     }
 
-    protected function preloadTreatments(array $employeeIds): void
+    protected function preloadTreatments(array $employeeIds, Carbon $rangeStart, Carbon $rangeEnd): void
     {
         if (empty($employeeIds)) {
             return;
         }
+
+        $monthStartStr = $this->startDate->format('Y-m-d');
+        $monthEndStr = $this->endDate->format('Y-m-d');
 
         $treatments = TreatmentEvent::where(function ($query) use ($employeeIds) {
             $query->whereIn('employee_id', $employeeIds)
                 ->orWhereIn('employment_id', $employeeIds);
         })
             ->where('status', TreatmentEventStatus::Approved->value)
-            ->where('effective_at', '>=', $this->startDate->copy()->startOfDay())
-            ->where('effective_at', '<=', $this->endDate->copy()->endOfDay())
+            ->where('effective_at', '>=', $rangeStart)
+            ->where('effective_at', '<=', $rangeEnd)
             ->orderBy('id', 'asc')
             ->get([
                 'id', 'employee_id', 'employment_id', 'reference_punch_id',
+                'reference_time_entry_id', 'reference_source',
                 'type', 'status', 'effective_at', 'new_value_json', 'reason_text',
             ]);
+
+        $byEmployeeLink = [];
+        $byEmploymentLink = [];
 
         foreach ($treatments as $treatment) {
             $dateStr = $treatment->effective_at->format('Y-m-d');
@@ -897,7 +910,12 @@ class MonthlyBatchContext
             }
             foreach ($merged as $dateStr => $byId) {
                 ksort($byId);
-                $this->treatmentsByEmployeeDate[$employee->id][$dateStr] = collect(array_values($byId));
+                $collection = collect(array_values($byId));
+                $this->rangeTreatmentsByEmployeeDate[$employee->id][$dateStr] = $collection;
+
+                if ($dateStr >= $monthStartStr && $dateStr <= $monthEndStr) {
+                    $this->treatmentsByEmployeeDate[$employee->id][$dateStr] = $collection;
+                }
             }
         }
     }

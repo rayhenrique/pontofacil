@@ -11,17 +11,381 @@ use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
 use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
+use App\Models\Sector;
 use App\Models\ShiftAssignment;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Carbon\Carbon;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 
 class MonthlyAttendanceReviewService
 {
     public function __construct(
         protected CalculateDailyJourneyAction $calculateDailyJourneyAction,
     ) {}
+
+    /**
+     * Retorna os setores acessíveis pelo usuário para a tela inicial de seleção,
+     * com contagem de servidores via SQL simples (sem carregar vínculos nem apurar jornadas).
+     *
+     * @return array{sectors: Collection, unassigned_employees_count: int, show_unassigned_card: bool}
+     */
+    public function getAvailableSectorsForReview(User $actor): array
+    {
+        $scopeService = app(SectorScopeService::class);
+        $scopeService->authorizeSchedules($actor);
+
+        $sectors = $scopeService->managedSectorsQuery($actor)
+            ->with('establishment:id,name')
+            ->withCount('employees')
+            ->orderBy('name')
+            ->get(['id', 'establishment_id', 'name', 'description']);
+
+        $unassignedEmployeesCount = $actor->isAdmin()
+            ? Employee::query()->whereNull('sector_id')->count()
+            : 0;
+
+        return [
+            'sectors' => $sectors,
+            'unassigned_employees_count' => $unassignedEmployeesCount,
+            'show_unassigned_card' => $actor->isAdmin() && $unassignedEmployeesCount > 0,
+        ];
+    }
+
+    /**
+     * Valida e normaliza o identificador de setor selecionado para a conferência.
+     * Aceita um ID numérico de setor autorizado ou 'unassigned'/'none' (exclusivo para Admin).
+     *
+     * @return array{mode: string, sector_id: ?int, sector_name: string}
+     *
+     * @throws AuthorizationException
+     */
+    public function authorizeAndNormalizeSectorFilter(User $actor, string|int|null $sectorFilter): array
+    {
+        $scopeService = app(SectorScopeService::class);
+        $scopeService->authorizeSchedules($actor);
+
+        $raw = trim((string) $sectorFilter);
+
+        if ($raw === '') {
+            return [
+                'mode' => 'none',
+                'sector_id' => null,
+                'sector_name' => '',
+            ];
+        }
+
+        if ($raw === 'unassigned' || $raw === 'none') {
+            if (! $actor->isAdmin()) {
+                throw new AuthorizationException('Acesso não autorizado.');
+            }
+
+            return [
+                'mode' => 'unassigned',
+                'sector_id' => null,
+                'sector_name' => 'Sem Setor',
+            ];
+        }
+
+        if (! ctype_digit($raw) || (int) $raw <= 0) {
+            throw new AuthorizationException('Acesso não autorizado.');
+        }
+
+        $sectorId = (int) $raw;
+        $scopeService->authorizeSector($actor, $sectorId);
+
+        $sector = Sector::query()->find($sectorId, ['id', 'name']);
+        if (! $sector) {
+            throw new AuthorizationException('Acesso não autorizado.');
+        }
+
+        return [
+            'mode' => 'sector',
+            'sector_id' => (int) $sector->id,
+            'sector_name' => (string) $sector->name,
+        ];
+    }
+
+    /**
+     * Calcula os indicadores operacionais dos cards do setor selecionado usando
+     * consultas SQL leves sobre `employees` e `monthly_attendance_reviews`,
+     * sem executar cálculo de jornada para os colaboradores fora da página atual.
+     *
+     * @param  array{mode: string, sector_id: ?int, sector_name: string}|null  $resolvedTarget
+     * @return array{sector_name: string, total_employees: int, reviewed_count: int, reviewed_with_reservation_count: int, pending_or_occurrences_count: int}
+     */
+    public function getSectorSummaryIndicators(
+        int $year,
+        int $month,
+        User $actor,
+        string|int $sectorFilter,
+        ?array $resolvedTarget = null,
+    ): array {
+        $target = $resolvedTarget ?? $this->authorizeAndNormalizeSectorFilter($actor, $sectorFilter);
+
+        if ($target['mode'] === 'none') {
+            return [
+                'sector_name' => '',
+                'total_employees' => 0,
+                'reviewed_count' => 0,
+                'reviewed_with_reservation_count' => 0,
+                'pending_or_occurrences_count' => 0,
+            ];
+        }
+
+        $baseEmployeeQuery = Employee::query();
+        if ($target['mode'] === 'unassigned') {
+            $baseEmployeeQuery->whereNull('employees.sector_id');
+        } else {
+            $baseEmployeeQuery->where('employees.sector_id', $target['sector_id']);
+        }
+
+        $totalEmployees = (clone $baseEmployeeQuery)->count();
+
+        $statusCounts = $totalEmployees > 0
+            ? MonthlyAttendanceReview::query()
+                ->where('year', $year)
+                ->where('month', $month)
+                ->whereIn('employee_id', (clone $baseEmployeeQuery)->select('employees.id'))
+                ->selectRaw('status, COUNT(*) as aggregate')
+                ->groupBy('status')
+                ->pluck('aggregate', 'status')
+            : collect();
+
+        $reviewedCount = (int) ($statusCounts[AttendanceReviewStatus::Reviewed->value] ?? 0);
+        $reviewedWithReservationCount = (int) ($statusCounts[AttendanceReviewStatus::ReviewedWithReservation->value] ?? 0);
+        $pendingOrOccurrencesCount = max(0, $totalEmployees - $reviewedCount - $reviewedWithReservationCount);
+
+        return [
+            'sector_name' => $target['sector_name'],
+            'total_employees' => $totalEmployees,
+            'reviewed_count' => $reviewedCount,
+            'reviewed_with_reservation_count' => $reviewedWithReservationCount,
+            'pending_or_occurrences_count' => $pendingOrOccurrencesCount,
+        ];
+    }
+
+    /**
+     * Retorna a página atual da conferência mensal para um setor específico,
+     * aplicando busca e paginação no banco de dados e processando o MonthlyBatchContext
+     * exclusivamente para os colaboradores da página atual.
+     *
+     * @return array<string, mixed>
+     */
+    public function getPaginatedSectorOverview(
+        int $year,
+        int $month,
+        User $actor,
+        string|int $sectorFilter,
+        string $search = '',
+        string $statusFilter = 'all',
+        int $page = 1,
+        int $perPage = 20,
+    ): array {
+        $target = $this->authorizeAndNormalizeSectorFilter($actor, $sectorFilter);
+        $perPage = min(max(1, $perPage), 50);
+        $page = max(1, $page);
+
+        $closedPeriod = ClosedPeriod::findForPeriod($year, $month);
+        $isClosed = $closedPeriod !== null && $closedPeriod->status === 'closed';
+
+        if ($isClosed) {
+            $closedPeriod->loadMissing('closer');
+        }
+
+        if ($target['mode'] === 'none') {
+            return [
+                'year' => $year,
+                'month' => $month,
+                'is_closed' => $isClosed,
+                'closed_period' => $closedPeriod,
+                'sector_name' => '',
+                'total_employees' => 0,
+                'reviewed_count' => 0,
+                'reviewed_with_reservation_count' => 0,
+                'pending_or_occurrences_count' => 0,
+                'total_filtered' => 0,
+                'current_page' => 1,
+                'per_page' => $perPage,
+                'total_pages' => 1,
+                'items' => [],
+            ];
+        }
+
+        $summary = $this->getSectorSummaryIndicators($year, $month, $actor, $sectorFilter, $target);
+
+        $query = Employee::query()
+            ->select([
+                'employees.id',
+                'employees.user_id',
+                'employees.sector_id',
+                'employees.work_schedule_id',
+                'employees.labor_rule_profile_id',
+                'employees.registration_number',
+                'employees.cpf',
+                'employees.job_title',
+                'employees.legal_regime',
+                'employees.daily_workload_minutes',
+                'employees.weekly_workload_minutes',
+                'employees.monthly_workload_minutes',
+                'employees.workload_modality',
+                'employees.is_variable_workload',
+                'employees.workload',
+                'employees.normative_entity',
+                'employees.normative_effective_from',
+                'employees.normative_effective_until',
+            ])
+            ->with([
+                'user:id,name,email',
+                'sector:id,establishment_id,name',
+                'sector.establishment',
+                'workSchedule',
+            ]);
+
+        if ($target['mode'] === 'unassigned') {
+            $query->whereNull('employees.sector_id');
+        } else {
+            $query->where('employees.sector_id', $target['sector_id']);
+        }
+
+        $trimmedSearch = trim($search);
+        if ($trimmedSearch !== '') {
+            $cpfDigits = preg_replace('/\D+/', '', $trimmedSearch) ?? '';
+            $likeTerm = '%'.str_replace(['%', '_'], ['\\%', '\\_'], $trimmedSearch).'%';
+
+            $query->where(function (Builder $q) use ($likeTerm, $cpfDigits, $trimmedSearch): void {
+                $q->where('employees.registration_number', 'like', $likeTerm)
+                    ->orWhere('employees.cpf', 'like', $likeTerm)
+                    ->orWhereHas('user', static function (Builder $uq) use ($likeTerm): void {
+                        $uq->where('users.name', 'like', $likeTerm);
+                    });
+
+                if ($cpfDigits !== '' && $cpfDigits !== $trimmedSearch) {
+                    $q->orWhere('employees.cpf', 'like', '%'.$cpfDigits.'%');
+                }
+            });
+        }
+
+        $query->orderBy('employees.id', 'desc');
+
+        $requiresLiveOccurrenceClassification = ! $isClosed
+            && in_array($statusFilter, [
+                AttendanceReviewStatus::Pending->value,
+                AttendanceReviewStatus::WithOccurrences->value,
+            ], true);
+
+        if ($statusFilter === AttendanceReviewStatus::Reviewed->value) {
+            $query->whereHas('monthlyAttendanceReviews', static function (Builder $rq) use ($year, $month): void {
+                $rq->where('year', $year)
+                    ->where('month', $month)
+                    ->where('status', AttendanceReviewStatus::Reviewed->value);
+            });
+        } elseif ($statusFilter === AttendanceReviewStatus::ReviewedWithReservation->value) {
+            $query->whereHas('monthlyAttendanceReviews', static function (Builder $rq) use ($year, $month): void {
+                $rq->where('year', $year)
+                    ->where('month', $month)
+                    ->where('status', AttendanceReviewStatus::ReviewedWithReservation->value);
+            });
+        } elseif (in_array($statusFilter, [
+            AttendanceReviewStatus::Pending->value,
+            AttendanceReviewStatus::WithOccurrences->value,
+        ], true)) {
+            $query->whereDoesntHave('monthlyAttendanceReviews', static function (Builder $rq) use ($year, $month): void {
+                $rq->where('year', $year)
+                    ->where('month', $month)
+                    ->whereIn('status', [
+                        AttendanceReviewStatus::Reviewed->value,
+                        AttendanceReviewStatus::ReviewedWithReservation->value,
+                    ]);
+            });
+        }
+
+        if ($isClosed && $statusFilter === AttendanceReviewStatus::WithOccurrences->value) {
+            return [
+                'year' => $year,
+                'month' => $month,
+                'is_closed' => $isClosed,
+                'closed_period' => $closedPeriod,
+                'sector_name' => $summary['sector_name'],
+                'total_employees' => $summary['total_employees'],
+                'reviewed_count' => $summary['reviewed_count'],
+                'reviewed_with_reservation_count' => $summary['reviewed_with_reservation_count'],
+                'pending_or_occurrences_count' => $summary['pending_or_occurrences_count'],
+                'total_filtered' => 0,
+                'current_page' => 1,
+                'per_page' => $perPage,
+                'total_pages' => 1,
+                'items' => [],
+            ];
+        }
+
+        if (! $requiresLiveOccurrenceClassification) {
+            $totalFiltered = (clone $query)->count();
+            $totalPages = max(1, (int) ceil($totalFiltered / $perPage));
+            $currentPage = min($page, $totalPages);
+
+            $pageEmployees = $totalFiltered > 0
+                ? $query->forPage($currentPage, $perPage)->get()
+                : collect();
+
+            $items = $this->buildItemsForChunk($pageEmployees, $year, $month, $closedPeriod, $isClosed);
+
+            return [
+                'year' => $year,
+                'month' => $month,
+                'is_closed' => $isClosed,
+                'closed_period' => $closedPeriod,
+                'sector_name' => $summary['sector_name'],
+                'total_employees' => $summary['total_employees'],
+                'reviewed_count' => $summary['reviewed_count'],
+                'reviewed_with_reservation_count' => $summary['reviewed_with_reservation_count'],
+                'pending_or_occurrences_count' => $summary['pending_or_occurrences_count'],
+                'total_filtered' => $totalFiltered,
+                'current_page' => $currentPage,
+                'per_page' => $perPage,
+                'total_pages' => $totalPages,
+                'items' => $items,
+            ];
+        }
+
+        // Quando o filtro exige distinguir entre 'pending' (sem ocorrências) e 'with_occurrences'
+        // na competência aberta, a consulta SQL já restringiu apenas aos não conferidos do setor.
+        $unreviewedEmployees = $query->get();
+        $matchingItems = [];
+
+        foreach ($unreviewedEmployees->chunk(50) as $chunk) {
+            $chunkItems = $this->buildItemsForChunk($chunk, $year, $month, $closedPeriod, false);
+            foreach ($chunkItems as $item) {
+                if ($item['status']->value === $statusFilter) {
+                    $matchingItems[] = $item;
+                }
+            }
+        }
+
+        $totalFiltered = count($matchingItems);
+        $totalPages = max(1, (int) ceil($totalFiltered / $perPage));
+        $currentPage = min($page, $totalPages);
+        $pagedItems = array_slice($matchingItems, ($currentPage - 1) * $perPage, $perPage);
+
+        return [
+            'year' => $year,
+            'month' => $month,
+            'is_closed' => $isClosed,
+            'closed_period' => $closedPeriod,
+            'sector_name' => $summary['sector_name'],
+            'total_employees' => $summary['total_employees'],
+            'reviewed_count' => $summary['reviewed_count'],
+            'reviewed_with_reservation_count' => $summary['reviewed_with_reservation_count'],
+            'pending_or_occurrences_count' => $summary['pending_or_occurrences_count'],
+            'total_filtered' => $totalFiltered,
+            'current_page' => $currentPage,
+            'per_page' => $perPage,
+            'total_pages' => $totalPages,
+            'items' => $pagedItems,
+        ];
+    }
 
     /**
      * Retorna a lista de colaboradores elegíveis para visualização/conferência
@@ -114,6 +478,7 @@ class MonthlyAttendanceReviewService
         if ($snapshot === null) {
             return [
                 'employee_id' => $employee->id,
+                'user_id' => $employee->user_id,
                 'name' => $employee->user?->name ?? 'Colaborador #'.$employee->id,
                 'cpf' => $employee->cpf,
                 'registration_number' => $employee->registration_number,
@@ -171,6 +536,7 @@ class MonthlyAttendanceReviewService
 
         return [
             'employee_id' => $employee->id,
+            'user_id' => $empSnapshot['user_id'] ?? $employee->user_id,
             'name' => $empSnapshot['name'] ?? $employee->user?->name ?? 'Colaborador #'.$employee->id,
             'cpf' => $empSnapshot['cpf'] ?? $employee->cpf,
             'registration_number' => $empSnapshot['registration_number'] ?? $employee->registration_number,
@@ -234,8 +600,6 @@ class MonthlyAttendanceReviewService
         $workedMinutes = 0;
         $occurrences = [];
         $incompleteDaysCount = 0;
-        $unjustifiedAbsencesCount = 0;
-        $missingScheduleDaysCount = 0;
 
         for ($d = 1; $d <= $daysInMonth; $d++) {
             $curDate = Carbon::createFromDate($year, $month, $d);
@@ -287,6 +651,7 @@ class MonthlyAttendanceReviewService
 
         return [
             'employee_id' => $employee->id,
+            'user_id' => $employee->user_id,
             'name' => $employee->user?->name ?? 'Colaborador #'.$employee->id,
             'cpf' => $employee->cpf,
             'registration_number' => $employee->registration_number,
@@ -312,6 +677,101 @@ class MonthlyAttendanceReviewService
     }
 
     /**
+     * Processa um lote restrito de colaboradores (como os 20 itens da página atual)
+     * retornando os itens analíticos prontos para exibição.
+     *
+     * @param  Collection<int, Employee>  $chunk
+     * @param  Collection<int, MonthlyAttendanceReview>|null  $reviewsByEmployee
+     * @return array<int, array<string, mixed>>
+     */
+    protected function buildItemsForChunk(
+        Collection $chunk,
+        int $year,
+        int $month,
+        ?ClosedPeriod $closedPeriod,
+        bool $isClosed,
+        ?Collection $reviewsByEmployee = null,
+    ): array {
+        if ($chunk->isEmpty()) {
+            return [];
+        }
+
+        $chunkIds = $chunk->map(static fn (Employee $employee): int => (int) $employee->id)->all();
+        $startOfMonth = Carbon::createFromDate($year, $month, 1)->startOfMonth();
+        $endOfMonth = $startOfMonth->copy()->endOfMonth();
+
+        if ($reviewsByEmployee === null) {
+            $reviewsByEmployee = MonthlyAttendanceReview::with('reviewer')
+                ->where('year', $year)
+                ->where('month', $month)
+                ->whereIn('employee_id', $chunkIds)
+                ->get()
+                ->keyBy(static fn (MonthlyAttendanceReview $review): int => (int) $review->employee_id);
+        }
+
+        $batch = null;
+        $pendingCounts = [];
+        $shiftsExistence = [];
+        $snapshotsByEmployee = collect();
+
+        if ($isClosed && $closedPeriod !== null) {
+            $snapshotsByEmployee = $closedPeriod->currentSnapshots()
+                ->whereIn('employee_id', $chunkIds)
+                ->get()
+                ->keyBy(static fn (ClosedPeriodEmployeeSnapshot $snapshot): int => (int) $snapshot->employee_id);
+        } else {
+            $batch = app(MonthlyJourneyBatchService::class)->forCompetence($chunk, $year, $month);
+
+            $pendingEvents = TreatmentEvent::where('status', TreatmentEventStatus::Pending)
+                ->whereBetween('effective_at', [$startOfMonth, $endOfMonth])
+                ->where(function ($query) use ($chunkIds): void {
+                    $query->whereIn('employee_id', $chunkIds)
+                        ->orWhereIn('employment_id', $chunkIds);
+                })
+                ->get(['employee_id', 'employment_id']);
+
+            foreach ($pendingEvents as $event) {
+                foreach (array_unique(array_filter([$event->employee_id, $event->employment_id])) as $ownerId) {
+                    $pendingCounts[$ownerId] = ($pendingCounts[$ownerId] ?? 0) + 1;
+                }
+            }
+
+            $shiftOwnerIds = ShiftAssignment::whereIn('employee_id', $chunkIds)
+                ->forPeriod($startOfMonth, $endOfMonth)
+                ->distinct()
+                ->pluck('employee_id')
+                ->all();
+
+            foreach ($shiftOwnerIds as $ownerId) {
+                $shiftsExistence[$ownerId] = true;
+            }
+        }
+
+        $items = [];
+
+        /** @var Employee $emp */
+        foreach ($chunk as $emp) {
+            $review = $reviewsByEmployee->get($emp->id);
+            $stale = ! $isClosed && $batch !== null && $this->isReviewStale($emp, $review, $batch);
+
+            $items[] = ($isClosed && $closedPeriod !== null)
+                ? $this->buildClosedItem($emp, $closedPeriod, $snapshotsByEmployee->get($emp->id), $review)
+                : $this->buildLiveItem(
+                    employee: $emp,
+                    year: $year,
+                    month: $month,
+                    batch: $batch,
+                    pendingTreatmentsCount: $pendingCounts[$emp->id] ?? 0,
+                    hasShiftsInPeriod: $shiftsExistence[$emp->id] ?? false,
+                    review: $review,
+                    stale: $stale,
+                );
+        }
+
+        return $items;
+    }
+
+    /**
      * Indica se a conferência registrada diverge do conjunto atual de
      * insumos da apuração, exigindo nova validação antes do fechamento.
      *
@@ -333,6 +793,7 @@ class MonthlyAttendanceReviewService
 
     /**
      * Retorna os resumos agregados e contadores de elegibilidade para a competência.
+     * Utilizado para validação global de fechamento (CloseMonthlyPeriodAction) e auditorias completas.
      */
     public function getCompetenceOverview(int $year, int $month, User $actor, ?int $sectorId = null): array
     {
@@ -360,11 +821,6 @@ class MonthlyAttendanceReviewService
                 ->keyBy(fn (MonthlyAttendanceReview $review) => $review->employee_id)
             : collect();
 
-        $batch = null;
-        $pendingCounts = [];
-        $shiftsExistence = [];
-        $snapshotsByEmployee = collect();
-
         $reviewedCount = 0;
         $reviewedWithReservationCount = 0;
         $pendingCount = 0;
@@ -376,69 +832,13 @@ class MonthlyAttendanceReviewService
         // Processamento em blocos para limitar o pico de memória,
         // preservando totais e itens idênticos ao processamento integral.
         foreach ($employees->chunk(100) as $chunk) {
-            $chunkIds = $chunk->map(fn (Employee $employee) => $employee->id)->all();
+            $chunkItems = $this->buildItemsForChunk($chunk, $year, $month, $closedPeriod, $isClosed, $reviewsByEmployee);
 
-            if ($isClosed) {
-                // Snapshots congelados do bloco (sem recálculo).
-                $snapshotsByEmployee = $closedPeriod->currentSnapshots()
-                    ->whereIn('employee_id', $chunkIds)
-                    ->get()
-                    ->keyBy(fn (ClosedPeriodEmployeeSnapshot $snapshot) => $snapshot->employee_id);
-            } else {
-                // Lote mensal compartilhado do bloco.
-                $batch = app(MonthlyJourneyBatchService::class)->forCompetence($chunk, $year, $month);
-
-                // Tratamentos pendentes por colaborador do bloco.
-                // Um tratamento com vínculo e emprego distintos conta para ambos,
-                // espelhando a consulta original (employee_id = X OR employment_id = X).
-                $pendingCounts = [];
-                $pendingEvents = TreatmentEvent::where('status', TreatmentEventStatus::Pending)
-                    ->whereBetween('effective_at', [$startOfMonth, $endOfMonth])
-                    ->where(function ($query) use ($chunkIds) {
-                        $query->whereIn('employee_id', $chunkIds)
-                            ->orWhereIn('employment_id', $chunkIds);
-                    })
-                    ->get(['employee_id', 'employment_id']);
-
-                foreach ($pendingEvents as $event) {
-                    foreach (array_unique(array_filter([$event->employee_id, $event->employment_id])) as $ownerId) {
-                        $pendingCounts[$ownerId] = ($pendingCounts[$ownerId] ?? 0) + 1;
-                    }
-                }
-
-                // Existência de plantões no período para o bloco.
-                $shiftsExistence = [];
-                $shiftOwnerIds = ShiftAssignment::whereIn('employee_id', $chunkIds)
-                    ->forPeriod($startOfMonth, $endOfMonth)
-                    ->distinct()
-                    ->pluck('employee_id')
-                    ->all();
-
-                foreach ($shiftOwnerIds as $ownerId) {
-                    $shiftsExistence[$ownerId] = true;
-                }
-            }
-
-            /** @var Employee $emp */
-            foreach ($chunk as $emp) {
-                $review = $reviewsByEmployee->get($emp->id);
-                $stale = ! $isClosed && $this->isReviewStale($emp, $review, $batch);
-                if ($stale) {
+            foreach ($chunkItems as $data) {
+                if (! empty($data['stale'])) {
                     $staleCount++;
                 }
 
-                $data = $isClosed
-                    ? $this->buildClosedItem($emp, $closedPeriod, $snapshotsByEmployee->get($emp->id), $review)
-                    : $this->buildLiveItem(
-                        employee: $emp,
-                        year: $year,
-                        month: $month,
-                        batch: $batch,
-                        pendingTreatmentsCount: $pendingCounts[$emp->id] ?? 0,
-                        hasShiftsInPeriod: $shiftsExistence[$emp->id] ?? false,
-                        review: $review,
-                        stale: $stale,
-                    );
                 $items[] = $data;
 
                 match ($data['status']) {
@@ -448,8 +848,6 @@ class MonthlyAttendanceReviewService
                     default => $pendingCount++,
                 };
             }
-
-            unset($batch, $snapshotsByEmployee, $pendingCounts, $shiftsExistence);
         }
 
         $totalChecked = $reviewedCount + $reviewedWithReservationCount;
@@ -475,8 +873,6 @@ class MonthlyAttendanceReviewService
             }
 
             // Tratamentos pendentes gerais
-            $startOfMonth = Carbon::createFromDate($year, $month, 1)->startOfMonth();
-            $endOfMonth = $startOfMonth->copy()->endOfMonth();
             $pendingTreatments = TreatmentEvent::where('status', TreatmentEventStatus::Pending)
                 ->whereBetween('effective_at', [$startOfMonth, $endOfMonth])
                 ->count();

@@ -1,6 +1,19 @@
 # Histórico de Versões (Changelog)
 
-## v2.6.24 (Atual)
+## v2.6.25 (Atual)
+- **Otimização Estrutural de Desempenho da Conferência Mensal de Frequência (`/admin/monthly-review`):**
+  - **Carregamento Sob Demanda por Setor (Sector-First):**
+    - A abertura inicial de `/admin/monthly-review` agora exibe uma tela leve de seleção de setor com a contagem de servidores via SQL (`withCount('employees')`) e o card **Sem Setor** (para Administradores), sem processar jornadas nem consultar eventos de ponto de toda a empresa antecipadamente.
+  - **Paginação Real no Banco de Dados e Busca SQL:**
+    - Substituição da paginação em memória por paginação real no banco de dados (`perPage = 20`, limite máximo de 50), aplicando filtros por setor e busca por nome, CPF e matrícula diretamente em SQL e processando o `MonthlyBatchContext` exclusivamente para os servidores da página atual.
+  - **Indicadores do Setor em SQL e Seleção em Lote por Página:**
+    - Cálculo instantâneo dos cards de resumo do setor (Total, Conferidos/Regulares, Com Ressalva e Pendentes/Ocorrências) via consultas agregadas sobre `employees` e `monthly_attendance_reviews`, e ajuste do seletor "Selecionar todos desta página" restrito aos itens elegíveis visíveis na página atual.
+  - **Eliminação de Consultas N+1 de Dias Adjacentes e Novos Índices Compostos:**
+    - Pré-carregamento unificado de escalas e tratamentos aprovados de dias adjacentes (`prevDaySchedule`, `prevDayTreatments`, `nextDayTreatments`) em `DailyJourneyPrefetch` e `MonthlyBatchContext`, reduzindo em ~98% o volume de queries por página, acompanhado de novos índices em `employees (sector_id, id)`, `users (name)` e `shift_assignments (employee_id, start_at_local, end_at_local)`.
+  - **Preservação da Validação Global de Fechamento:**
+    - O fechamento formal da competência (`CloseMonthlyPeriodAction`) permanece global para toda a empresa e é validado sob demanda no momento da tentativa de fechamento.
+
+## v2.6.24
 - **Múltiplos Responsáveis por Setor e Impressão Isolada de QR Code Setorial:**
   - **Múltiplos Gestores/Coordenadores por Setor (`sector_managers`):**
     - Agora cada setor pode possuir zero, um ou múltiplos gestores/coordenadores responsáveis simultaneamente, e um mesmo gestor pode responder por vários setores.

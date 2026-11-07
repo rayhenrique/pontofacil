@@ -7,6 +7,8 @@ use App\Domain\PTRP\Actions\CloseMonthlyPeriodAction;
 use App\Domain\PTRP\Actions\ReopenMonthlyPeriodAction;
 use App\Domain\PTRP\Actions\ReviewMonthlyAttendanceAction;
 use App\Domain\PTRP\Services\MonthlyAttendanceReviewService;
+use App\Domain\PTRP\Services\MonthlyBatchContext;
+use App\Domain\PTRP\Services\MonthlyJourneyBatchService;
 use App\Enums\AttendanceReviewStatus;
 use App\Enums\LegalRegime;
 use App\Enums\ShiftOrigin;
@@ -26,6 +28,8 @@ use App\Models\WorkSchedule;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -440,7 +444,7 @@ class MonthlyAttendanceReviewTest extends TestCase
     }
 
     /**
-     * 9. Componente Livewire: RH consegue visualizar lista, conferir e fechar mês sem acessar Banco de Horas.
+     * 9. Componente Livewire: RH consegue selecionar setor, identificar pendências, conferir e fechar mês.
      */
     public function test_componente_livewire_permite_rh_identificar_pendencias_conferir_e_fechar(): void
     {
@@ -450,6 +454,10 @@ class MonthlyAttendanceReviewTest extends TestCase
 
         Livewire::test('admin.monthly-review', ['year' => 2026, 'month' => 10])
             ->assertSee('Conferência Mensal de Frequência')
+            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('Saúde e Vigilância')
+            ->assertDontSee('Servidor Livewire')
+            ->call('selectSector', (string) $this->sectorA->id)
             ->assertSee('Servidor Livewire')
             ->assertSee('Aguardando conferência')
             ->call('openReviewModal', $emp->id)
@@ -466,5 +474,355 @@ class MonthlyAttendanceReviewTest extends TestCase
         $period = ClosedPeriod::findForPeriod(2026, 10);
         $this->assertNotNull($period);
         $this->assertEquals('closed', $period->status);
+    }
+
+    /**
+     * 10. Abrir /admin/monthly-review sem setor selecionado não executa cálculo de jornada nem consulta tabelas pesadas.
+     */
+    public function test_initial_open_without_sector_does_not_calculate_journeys(): void
+    {
+        $empA = $this->createEmployee('Servidor A', $this->sectorA, $this->standardSchedule);
+        $empB = $this->createEmployee('Servidor B', $this->sectorB, $this->standardSchedule);
+        $this->registerPunch($empA, Carbon::parse('2026-10-01 08:00:00'), 'in');
+        $this->registerPunch($empB, Carbon::parse('2026-10-01 08:00:00'), 'in');
+
+        $queriesExecuted = [];
+        DB::listen(function ($query) use (&$queriesExecuted): void {
+            $queriesExecuted[] = strtolower($query->sql);
+        });
+
+        $this->actingAs($this->adminUser);
+
+        Livewire::test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('Saúde e Vigilância')
+            ->assertSee('Infraestrutura e Obras')
+            ->assertDontSee('Servidor A')
+            ->assertDontSee('Servidor B');
+
+        foreach ($queriesExecuted as $sql) {
+            $this->assertStringNotContainsString('punch_events', $sql, 'Não deve consultar punch_events na tela inicial.');
+            $this->assertStringNotContainsString('time_entries', $sql, 'Não deve consultar time_entries na tela inicial.');
+            $this->assertStringNotContainsString('shift_assignments', $sql, 'Não deve consultar shift_assignments na tela inicial.');
+            $this->assertStringNotContainsString('treatment_events', $sql, 'Não deve consultar treatment_events na tela inicial.');
+            $this->assertStringNotContainsString('closed_period_employee_snapshots', $sql, 'Não deve consultar snapshots na tela inicial.');
+        }
+    }
+
+    /**
+     * 11. Administrador vê todos os setores e card "Sem Setor" quando aplicável; Gestor vê apenas seus setores (incluindo múltiplos responsáveis).
+     */
+    public function test_sector_visibility_for_admin_and_multiple_managers_and_unassigned_card(): void
+    {
+        $this->createEmployee('Servidor A', $this->sectorA, $this->standardSchedule);
+        $this->createEmployee('Servidor B', $this->sectorB, $this->standardSchedule);
+
+        // Colaborador sem setor
+        $unassignedUser = User::create([
+            'name' => 'Servidor Sem Lotacao',
+            'email' => 'semlotacao@pref.local',
+            'password' => 'secret123',
+            'role' => UserRole::Employee,
+        ]);
+        $empUnassigned = Employee::create([
+            'user_id' => $unassignedUser->id,
+            'sector_id' => null,
+            'work_schedule_id' => $this->standardSchedule->id,
+            'registration_number' => 'MAT-9999',
+            'cpf' => '99988877766',
+            'job_title' => 'Servidor Geral',
+            'legal_regime' => LegalRegime::CLT,
+        ]);
+
+        // Co-gestor adicionado como segundo responsável do Setor A
+        $coManagerA = User::create([
+            'name' => 'Coordenador Adjunto Saúde',
+            'email' => 'adjunto.saude@pref.local',
+            'password' => 'secret123',
+            'role' => UserRole::Manager,
+        ]);
+        $this->sectorA->syncManagers([$this->managerA->id, $coManagerA->id]);
+
+        // Admin vê Setor A, Setor B e o card "Sem Setor"
+        Livewire::actingAs($this->adminUser)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->assertSee('Saúde e Vigilância')
+            ->assertSee('Infraestrutura e Obras')
+            ->assertSee('Sem Setor')
+            ->call('selectSector', 'unassigned')
+            ->assertSee('Servidor Sem Lotacao')
+            ->assertDontSee('Servidor A')
+            ->call('backToSectors')
+            ->assertSet('sectorId', '')
+            ->assertSee('Selecione um Setor para Conferência');
+
+        // Segundo responsável (coManagerA) vê apenas o Setor A e NÃO vê Setor B nem "Sem Setor"
+        Livewire::actingAs($coManagerA)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->assertSee('Saúde e Vigilância')
+            ->assertDontSee('Infraestrutura e Obras')
+            ->assertDontSee('Sem Setor')
+            ->call('selectSector', (string) $this->sectorA->id)
+            ->assertSee('Servidor A')
+            ->assertDontSee('Servidor B');
+
+        // Gestor sem nenhum setor vinculado vê mensagem orientativa
+        $unlinkedManager = User::create([
+            'name' => 'Gestor Sem Setor',
+            'email' => 'gestor.vazio@pref.local',
+            'password' => 'secret123',
+            'role' => UserRole::Manager,
+        ]);
+        Livewire::actingAs($unlinkedManager)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->assertSee('Você não possui setores vinculados sob sua responsabilidade');
+
+        $this->assertNotNull($empUnassigned->id);
+    }
+
+    /**
+     * 12. Gestor não consegue consultar setor não autorizado nem 'unassigned' manipulando sectorId.
+     */
+    public function test_manager_cannot_access_unauthorized_sector_or_unassigned(): void
+    {
+        Livewire::actingAs($this->managerA)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->call('selectSector', (string) $this->sectorB->id)
+            ->assertForbidden();
+
+        Livewire::actingAs($this->managerA)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->set('sectorId', 'unassigned')
+            ->assertForbidden();
+    }
+
+    /**
+     * 13. Busca SQL por nome, CPF e matrícula, filtro por status e seleção em lote apenas da página atual.
+     */
+    public function test_sql_search_status_filter_and_current_page_batch_selection(): void
+    {
+        // Criar 25 colaboradores elegíveis no Setor A (Página 1 = 20, Página 2 = 5)
+        $created = [];
+        for ($i = 1; $i <= 25; $i++) {
+            $created[] = $this->createEmployee(sprintf('Colaborador Paginado %02d', $i), $this->sectorA, $this->standardSchedule);
+        }
+
+        // Criar 1 colaborador com batida ímpar (com ocorrência)
+        $empOccurrence = $this->createEmployee('Valdemar Ocorrencia Especial', $this->sectorA, $this->standardSchedule);
+        $empOccurrence->update(['cpf' => '11122233399', 'registration_number' => 'MAT-ESP-777']);
+        $this->registerPunch($empOccurrence, Carbon::parse('2026-10-01 08:00:00'), 'in');
+
+        // Conferir 1 colaborador sem ressalva e 1 com ressalva
+        $action = app(ReviewMonthlyAttendanceAction::class);
+        $action->reviewEmployee($created[0], 2026, 10, $this->managerA);
+        $action->reviewEmployee($created[1], 2026, 10, $this->managerA, 'Ressalva de teste registrada.');
+
+        $component = Livewire::actingAs($this->managerA)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->call('selectSector', (string) $this->sectorA->id);
+
+        // Na página 1 existem 20 itens (19 elegíveis + 1 com ocorrência, pois ordena por id desc)
+        $component->set('selectAll', true);
+        $selectedOnPage1 = $component->get('selectedIds');
+        $this->assertCount(19, $selectedOnPage1, 'Deve selecionar apenas os 19 elegíveis da página 1 (de 20 itens na página).');
+        $this->assertNotContains($empOccurrence->id, $selectedOnPage1);
+
+        // Ir para página 2 deve limpar a seleção e permitir selecionar apenas os 6 restantes da página 2
+        $component->call('nextPage')
+            ->assertSet('page', 2)
+            ->assertSet('selectedIds', [])
+            ->set('selectAll', true);
+        $this->assertCount(6, $component->get('selectedIds'));
+
+        // Busca SQL por nome, CPF e matrícula
+        $component->set('search', 'Valdemar')
+            ->assertSet('page', 1)
+            ->assertSee('Valdemar Ocorrencia Especial')
+            ->assertDontSee('Colaborador Paginado 01');
+
+        $component->set('search', '11122233399')
+            ->assertSee('Valdemar Ocorrencia Especial');
+
+        $component->set('search', 'MAT-ESP-777')
+            ->assertSee('Valdemar Ocorrencia Especial');
+
+        // Filtro por status
+        $component->call('clearFilters')
+            ->set('statusFilter', AttendanceReviewStatus::Reviewed->value)
+            ->assertSee($created[0]->user->name)
+            ->assertDontSee($created[1]->user->name);
+
+        $component->set('statusFilter', AttendanceReviewStatus::ReviewedWithReservation->value)
+            ->assertSee($created[1]->user->name)
+            ->assertDontSee($created[0]->user->name);
+
+        $component->set('statusFilter', AttendanceReviewStatus::WithOccurrences->value)
+            ->assertSee('Valdemar Ocorrencia Especial')
+            ->assertDontSee($created[0]->user->name);
+    }
+
+    /**
+     * 14. Validação global no fechamento: setor aberto 100% conferido não permite fechar se outro setor tiver pendência.
+     */
+    public function test_global_closing_validation_blocks_close_when_another_sector_has_pending_employees(): void
+    {
+        $empA = $this->createEmployee('Servidor Setor A Conferido', $this->sectorA, $this->standardSchedule);
+        $empB = $this->createEmployee('Servidor Setor B Pendente', $this->sectorB, $this->standardSchedule);
+
+        // Conferir todos do Setor A, deixando o Setor B pendente
+        app(ReviewMonthlyAttendanceAction::class)->reviewEmployee($empA, 2026, 10, $this->adminUser);
+
+        // Admin abre o Setor A (que está 100% conferido) e tenta fechar a competência
+        Livewire::actingAs($this->adminUser)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->call('selectSector', (string) $this->sectorA->id)
+            ->call('openCloseModal')
+            ->assertSet('showCloseModal', false)
+            ->assertDispatched('app-modal-alert');
+
+        // Após conferir também o Setor B, o fechamento global é liberado
+        app(ReviewMonthlyAttendanceAction::class)->reviewEmployee($empB, 2026, 10, $this->adminUser);
+
+        Livewire::actingAs($this->adminUser)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->call('selectSector', (string) $this->sectorA->id)
+            ->call('openCloseModal')
+            ->assertSet('showCloseModal', true)
+            ->call('confirmClosePeriod')
+            ->assertSet('showCloseModal', false);
+
+        $this->assertTrue(ClosedPeriod::isClosed(2026, 10));
+    }
+
+    /**
+     * 15. Teste de carga/escala (1.000 funcionários em 5 setores, 200 por setor):
+     * - Acesso inicial processa 0 funcionários.
+     * - Seleção de 1 setor com paginação de 20 processa exatamente 20 funcionários (nunca 200 nem 1.000).
+     */
+    public function test_load_scale_1000_employees_across_5_sectors_processes_only_current_page(): void
+    {
+        $sectors = [$this->sectorA, $this->sectorB];
+        for ($s = 3; $s <= 5; $s++) {
+            $sectors[] = Sector::create([
+                'establishment_id' => $this->establishment->id,
+                'name' => "Setor Escala {$s}",
+            ]);
+        }
+
+        $now = now()->toDateTimeString();
+        $seq = 1;
+
+        foreach ($sectors as $sector) {
+            $userRows = [];
+            for ($i = 1; $i <= 200; $i++) {
+                $userRows[] = [
+                    'name' => "Servidor Lote {$seq}",
+                    'email' => "lote.{$seq}@pref.local",
+                    'password' => 'x',
+                    'role' => UserRole::Employee->value,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+                $seq++;
+            }
+            DB::table('users')->insert($userRows);
+        }
+
+        $insertedUserIds = User::where('email', 'like', 'lote.%@pref.local')
+            ->orderBy('id')
+            ->pluck('id')
+            ->all();
+
+        $this->assertCount(1000, $insertedUserIds);
+
+        $empRows = [];
+        foreach ($insertedUserIds as $idx => $uid) {
+            $sectorIdx = intdiv($idx, 200);
+            $empRows[] = [
+                'user_id' => $uid,
+                'sector_id' => $sectors[$sectorIdx]->id,
+                'work_schedule_id' => $this->standardSchedule->id,
+                'registration_number' => sprintf('LOTE-%05d', $idx + 1),
+                'cpf' => sprintf('%011d', 50000000000 + $idx),
+                'job_title' => 'Servidor Escala',
+                'legal_regime' => LegalRegime::CLT->value,
+                'daily_workload_minutes' => 480,
+                'weekly_workload_minutes' => 2400,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+
+            if (count($empRows) === 250) {
+                DB::table('employees')->insert($empRows);
+                $empRows = [];
+            }
+        }
+
+        $this->assertEquals(1000, Employee::count());
+
+        // Instrumentar MonthlyJourneyBatchService para medir quantos colaboradores têm jornada processada
+        $processedEmployeesCount = 0;
+        $batchCallsCount = 0;
+        $originalService = new MonthlyJourneyBatchService;
+
+        $this->app->bind(
+            MonthlyJourneyBatchService::class,
+            function () use (&$processedEmployeesCount, &$batchCallsCount, $originalService) {
+                return new class($processedEmployeesCount, $batchCallsCount, $originalService) extends MonthlyJourneyBatchService
+                {
+                    public function __construct(
+                        private int &$processedCount,
+                        private int &$callsCount,
+                        private MonthlyJourneyBatchService $delegate,
+                    ) {}
+
+                    public function forCompetence(Collection $employees, int $year, int $month): MonthlyBatchContext
+                    {
+                        $this->callsCount++;
+                        $this->processedCount += $employees->count();
+
+                        return $this->delegate->forCompetence($employees, $year, $month);
+                    }
+                };
+            }
+        );
+
+        // 1. Acesso inicial a /admin/monthly-review sem setor selecionado -> 0 funcionários processados!
+        $initialQueries = 0;
+        DB::listen(function () use (&$initialQueries): void {
+            $initialQueries++;
+        });
+
+        $component = Livewire::actingAs($this->adminUser)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('200 servidores');
+
+        $this->assertSame(0, $batchCallsCount, 'Nenhum lote mensal deve ser construído na abertura inicial.');
+        $this->assertSame(0, $processedEmployeesCount, 'Zero funcionários devem ter jornada processada na abertura inicial.');
+        $this->assertLessThan(15, $initialQueries, "Abertura inicial deve executar pouquíssimas queries (executou {$initialQueries}).");
+
+        // 2. Selecionar 1 setor (com 200 funcionários) e paginação de 20 -> exatamente 20 funcionários processados!
+        $queriesBeforeSelect = $initialQueries;
+        $memBefore = memory_get_usage(true);
+
+        $component->call('selectSector', (string) $this->sectorA->id)
+            ->assertSee('Saúde e Vigilância')
+            ->assertSee('Página 1 de 10 (200 servidores)');
+
+        $sectorSelectQueries = $initialQueries - $queriesBeforeSelect;
+        $memDeltaMb = (memory_get_usage(true) - $memBefore) / (1024 * 1024);
+
+        $this->assertSame(1, $batchCallsCount, 'Deve construir apenas 1 lote mensal para a página atual.');
+        $this->assertSame(20, $processedEmployeesCount, 'Deve processar estritamente os 20 funcionários da página atual (nunca 200 ou 1.000).');
+        $this->assertLessThan(40, $sectorSelectQueries, "Seleção do setor deve manter queries controladas (executou {$sectorSelectQueries}).");
+        $this->assertLessThan(32, $memDeltaMb, 'Consumo de memória da página de 20 servidores deve ser baixo e estável.');
+
+        // 3. Navegar para a página 2 -> processa apenas mais 20 funcionários
+        $component->call('nextPage')
+            ->assertSee('Página 2 de 10 (200 servidores)');
+
+        $this->assertSame(2, $batchCallsCount);
+        $this->assertSame(40, $processedEmployeesCount);
     }
 }

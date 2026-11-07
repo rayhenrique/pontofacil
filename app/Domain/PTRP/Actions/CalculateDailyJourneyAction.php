@@ -274,7 +274,9 @@ class CalculateDailyJourneyAction
         $isPrevShiftMidnight = $prevShift && $this->shiftMidnightService->isAuthorizedCrossMidnightShift($prevShift, $employee);
         $prevScheduleEnd = null;
         if (! $isPrevShiftMidnight && $prevShift === null) {
-            $prevSchedule = $employee->getWorkScheduleForDate($prevDayStart);
+            $prevSchedule = ($prefetch !== null && $prefetch->neighborsResolved)
+                ? $prefetch->prevDaySchedule
+                : $employee->getWorkScheduleForDate($prevDayStart);
             if ($prevSchedule && $prevSchedule->isAuthorizedForRegime($employee->legal_regime)) {
                 $prevDaySchedule = $prevSchedule->getScheduleForDay($prevDayStart->dayOfWeek);
                 $prevPeriods = $prevDaySchedule['periods'] ?? [];
@@ -313,14 +315,18 @@ class CalculateDailyJourneyAction
         }
 
         // Tratamentos aprovados da véspera
-        $prevTreatments = TreatmentEvent::where(function ($q) use ($employee) {
-            $q->where('employee_id', $employee->id)
-                ->orWhere('employment_id', $employee->id);
-        })
-            ->where('status', TreatmentEventStatus::Approved)
-            ->where('effective_at', '>=', $prevDayStart)
-            ->where('effective_at', '<', $prevDayEnd)
-            ->get();
+        if ($prefetch !== null && $prefetch->neighborsResolved) {
+            $prevTreatments = $prefetch->prevDayTreatments;
+        } else {
+            $prevTreatments = TreatmentEvent::where(function ($q) use ($employee) {
+                $q->where('employee_id', $employee->id)
+                    ->orWhere('employment_id', $employee->id);
+            })
+                ->where('status', TreatmentEventStatus::Approved)
+                ->where('effective_at', '>=', $prevDayStart)
+                ->where('effective_at', '<', $prevDayEnd)
+                ->get();
+        }
 
         $prevDisregardedIds = $prevTreatments
             ->where('type', TreatmentEventType::PunchDisregarded)
@@ -650,7 +656,7 @@ class CalculateDailyJourneyAction
             $nextDayEnd = $nextDayStart->copy()->addDay();
             $shiftEndWithGrace = $effectiveCurrentEnd->copy()->addHours(3);
 
-            if ($prefetch !== null && $prefetch->neighborsResolved && $prefetch->nextDayPunches->isNotEmpty()) {
+            if ($prefetch !== null && $prefetch->neighborsResolved) {
                 $nextPunches = $prefetch->nextDayPunches;
             } else {
                 $nextPunches = PunchEvent::where(function ($q) use ($employee) {
@@ -672,15 +678,22 @@ class CalculateDailyJourneyAction
                 }
             }
 
-            $nextTreatments = TreatmentEvent::where(function ($q) use ($employee) {
-                $q->where('employee_id', $employee->id)
-                    ->orWhere('employment_id', $employee->id);
-            })
-                ->where('status', TreatmentEventStatus::Approved)
-                ->where('effective_at', '>=', $nextDayStart)
-                ->where('effective_at', '<=', $shiftEndWithGrace)
-                ->orderBy('effective_at', 'asc')
-                ->get();
+            if ($prefetch !== null && $prefetch->neighborsResolved) {
+                $nextTreatments = $prefetch->nextDayTreatments
+                    ->filter(fn ($t) => $t->effective_at->lte($shiftEndWithGrace))
+                    ->sortBy('effective_at')
+                    ->values();
+            } else {
+                $nextTreatments = TreatmentEvent::where(function ($q) use ($employee) {
+                    $q->where('employee_id', $employee->id)
+                        ->orWhere('employment_id', $employee->id);
+                })
+                    ->where('status', TreatmentEventStatus::Approved)
+                    ->where('effective_at', '>=', $nextDayStart)
+                    ->where('effective_at', '<=', $shiftEndWithGrace)
+                    ->orderBy('effective_at', 'asc')
+                    ->get();
+            }
 
             $nextDisregardedIds = $nextTreatments
                 ->where('type', TreatmentEventType::PunchDisregarded)

@@ -33,6 +33,12 @@ class DailyJourneyPrefetch
     /** @var Collection<int, mixed> Marcações do dia seguinte (com fallback legado já aplicado). */
     public Collection $nextDayPunches;
 
+    /** @var Collection<int, mixed> Tratamentos aprovados do dia anterior. */
+    public Collection $prevDayTreatments;
+
+    /** @var Collection<int, mixed> Tratamentos aprovados do dia seguinte. */
+    public Collection $nextDayTreatments;
+
     /** @var Collection<int, mixed>|null Eventos de calendário aplicáveis ao dia (ordenados por prioridade). */
     public ?Collection $calendarEvents;
 
@@ -48,14 +54,19 @@ class DailyJourneyPrefetch
         public bool $legacyResolved = false,
         public bool $neighborsResolved = false,
         public ?ShiftAssignment $prevShift = null,
+        public ?WorkSchedule $prevDaySchedule = null,
         ?Collection $legacyEntries = null,
         ?Collection $prevDayPunches = null,
         ?Collection $nextDayPunches = null,
+        ?Collection $prevDayTreatments = null,
+        ?Collection $nextDayTreatments = null,
         ?Collection $calendarEvents = null,
     ) {
         $this->legacyEntries = $legacyEntries ?? collect();
         $this->prevDayPunches = $prevDayPunches ?? collect();
         $this->nextDayPunches = $nextDayPunches ?? collect();
+        $this->prevDayTreatments = $prevDayTreatments ?? collect();
+        $this->nextDayTreatments = $nextDayTreatments ?? collect();
         $this->calendarEvents = $calendarEvents;
     }
 }
