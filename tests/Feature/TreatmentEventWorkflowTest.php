@@ -128,6 +128,7 @@ class TreatmentEventWorkflowTest extends TestCase
             effectiveAt: Carbon::parse('2026-10-05 16:00:00'),
             reasonText: 'Saída às 16h esquecida por consulta médica autorizada',
             requestedBy: $this->employeeUser,
+            newValueJson: ['direction' => 'out'],
         );
 
         // Admin aprova

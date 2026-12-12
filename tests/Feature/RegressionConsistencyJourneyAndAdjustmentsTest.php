@@ -197,7 +197,7 @@ class RegressionConsistencyJourneyAndAdjustmentsTest extends TestCase
 
         // 2. Validação no Espelho de Ponto (Livewire Timesheet)
         Livewire::actingAs($user)
-            ->test('timesheet')
+            ->test('timesheet', ['month' => 10, 'year' => 2026])
             ->assertOk()
             ->assertSee('08:00')
             ->assertSee('12:00')

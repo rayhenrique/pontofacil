@@ -406,7 +406,8 @@ class MonthlyAttendanceReportTest extends TestCase
 
         $this->actingAs($this->adminUser);
 
-        Livewire::test('admin.reports', ['year' => 2026, 'month' => 10])
+        Livewire::withQueryParams(['year' => 2026, 'month' => 10])
+            ->test('admin.reports')
             ->assertSee('Relatório Mensal Consolidado de Frequência')
             ->assertSee('Servidor Livewire Reports')
             ->assertSee('Exportar CSV')

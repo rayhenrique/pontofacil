@@ -370,6 +370,37 @@ class MonthlyApurationParityTest extends TestCase
         $this->assertEquals($adminOverview['items'][0]['worked_minutes'], $managerOverview['items'][0]['worked_minutes']);
     }
 
+    public function test_approved_absence_is_excluded_from_reported_absences_after_monthly_closing(): void
+    {
+        $this->travelTo(Carbon::parse('2026-11-02 10:00:00'));
+        $employee = $this->createEmployee('Servidor com atestado');
+        $this->assign($employee, $this->administrativeSchedule());
+        $absence = app(RequestTreatmentEventAction::class)->execute(
+            employee: $employee,
+            type: TreatmentEventType::AbsenceJustified,
+            effectiveAt: Carbon::parse('2026-10-06 12:00:00'),
+            reasonText: 'Atestado de um dia',
+            requestedBy: $employee->user,
+        );
+        $reports = app(MonthlyAttendanceReportService::class);
+
+        $pendingReport = $reports->getReportData(2026, 10, $this->admin);
+        $this->assertSame(10560, $pendingReport['rows'][0]['absence_minutes']);
+
+        app(ApproveTreatmentEventAction::class)->execute(event: $absence, approvedBy: $this->admin);
+        $approvedReport = $reports->getReportData(2026, 10, $this->admin);
+        $this->assertSame(10080, $approvedReport['rows'][0]['absence_minutes']);
+
+        app(ReviewMonthlyAttendanceAction::class)->reviewEmployee($employee, 2026, 10, $this->admin);
+        $closed = app(CloseMonthlyPeriodAction::class)->execute(2026, 10, $this->admin);
+        $closedReport = $reports->getReportData(2026, 10, $this->admin);
+        $snapshot = $closed->currentSnapshots()->where('employee_id', $employee->id)->sole();
+
+        $this->assertTrue($closedReport['is_closed']);
+        $this->assertSame(10080, $closedReport['rows'][0]['absence_minutes']);
+        $this->assertSame([$absence->id], array_column($snapshot->treatment_snapshot, 'id'));
+    }
+
     public function test_closed_period_still_reads_snapshots_without_recalculation(): void
     {
         $schedule = $this->administrativeSchedule();

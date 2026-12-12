@@ -101,17 +101,17 @@ class TimesheetTreatmentRequestEnhancementTest extends TestCase
 
         Livewire::actingAs($user)
             ->test('timesheet', ['userId' => $user->id, 'month' => 10, 'year' => 2026])
-            ->call('openTreatmentModal', '2026-10-07', 'manual_punch_added')
-            ->assertSet('showTreatmentModal', true)
-            ->assertSet('reqType', TreatmentEventType::ManualPunchAdded->value)
-            ->assertSet('reqDate', '2026-10-07')
+            ->call('openPointAdjustmentModal', $employee->id, '2026-10-07')
+            ->assertSet('showAdjustmentModal', true)
+            ->assertSet('adjAction', 'add_entry')
+            ->assertSet('adjDate', '2026-10-07')
             // Abrir para marcação específica via botão contextual
-            ->call('openTreatmentModalForPunch', $punch->id)
-            ->assertSet('showTreatmentModal', true)
-            ->assertSet('reqType', TreatmentEventType::PunchDisregarded->value)
-            ->assertSet('reqDate', '2026-10-07')
-            ->assertSet('reqReferencePunchId', $punch->id)
-            ->assertCount('availablePunchesForDate', 1);
+            ->call('openPointAdjustmentModal', $employee->id, '2026-10-07', 'disregard_punch', $punch->id)
+            ->assertSet('showAdjustmentModal', true)
+            ->assertSet('adjAction', 'disregard_punch')
+            ->assertSet('adjDate', '2026-10-07')
+            ->assertSet('adjRefPunchId', $punch->id)
+            ->assertCount('adjAvailablePunches', 1);
     }
 
     /**
@@ -181,11 +181,11 @@ class TimesheetTreatmentRequestEnhancementTest extends TestCase
 
         Livewire::actingAs($user)
             ->test('timesheet', ['userId' => $user->id, 'month' => 10, 'year' => 2026])
-            ->call('openTreatmentModalForPunch', $rawPunch->id)
-            ->set('reqReason', 'Registro duplicado por reflexo no leitor biométrico')
-            ->call('submitTreatmentRequest')
+            ->call('openPointAdjustmentModal', $employee->id, '2026-10-10', 'disregard_punch', $rawPunch->id)
+            ->set('adjReason', 'Registro duplicado por reflexo no leitor biométrico')
+            ->call('submitPointAdjustment')
             ->assertHasNoErrors()
-            ->assertSet('showTreatmentModal', false);
+            ->assertSet('showAdjustmentModal', false);
 
         $treatment = TreatmentEvent::where('reference_punch_id', $rawPunch->id)->first();
         $this->assertNotNull($treatment);
@@ -299,18 +299,19 @@ class TimesheetTreatmentRequestEnhancementTest extends TestCase
 
         $component = Livewire::actingAs($user)
             ->test('timesheet', ['userId' => $user->id, 'month' => 10, 'year' => 2026])
-            ->call('openTreatmentModalForPunch', $punch->id)
-            ->set('reqReason', 'Primeira solicitação de desconsideração')
-            ->call('submitTreatmentRequest')
+            ->call('openPointAdjustmentModal', $employee->id, '2026-10-14', 'disregard_punch', $punch->id)
+            ->set('adjReason', 'Primeira solicitação de desconsideração')
+            ->call('submitPointAdjustment')
             ->assertHasNoErrors();
 
         $this->assertEquals(1, TreatmentEvent::where('reference_punch_id', $punch->id)->count());
 
         // Segunda tentativa para a mesma batida enquanto a primeira estiver pendente
-        $component->call('openTreatmentModalForPunch', $punch->id)
-            ->set('reqReason', 'Segunda tentativa duplicada')
-            ->call('submitTreatmentRequest')
-            ->assertSee('Já existe uma solicitação pendente');
+        $component->call('openPointAdjustmentModal', $employee->id, '2026-10-14', 'disregard_punch', $punch->id)
+            ->set('adjReason', 'Segunda tentativa duplicada')
+            ->call('submitPointAdjustment')
+            ->assertDispatched('app-modal-alert', static fn (string $event, array $parameters): bool => $parameters[0]['type'] === 'error'
+                && $parameters[0]['message'] === 'Esta marcação já possui uma solicitação de desconsideração pendente de análise.');
 
         $this->assertEquals(1, TreatmentEvent::where('reference_punch_id', $punch->id)->count());
     }
