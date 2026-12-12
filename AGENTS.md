@@ -1,139 +1,54 @@
-<laravel-boost-guidelines>
-=== foundation rules ===
+# PontoFácil
 
-# Laravel Boost Guidelines
+## Escopo e arquitetura
 
-## Foundational Context
+- Investigue somente os arquivos relevantes à tarefa. Confira arquivos vizinhos para seguir estrutura, nomes e padrões existentes.
+- Se `.ai/rules` existir, antes de planejar ou editar, leia `.ai/rules/index.md` e todas as regras aplicáveis aos caminhos em escopo. Busque também por termos da tarefa com `rg -in '<termo>' .ai/rules`.
+- Preserve a stack do projeto: PHP 8.5, Laravel 13, Eloquent, Livewire 4, Blade, Alpine.js, Tailwind CSS 4 e Vite 8.
+- Preserve a arquitetura single-tenant: uma empresa por instalação, com banco, arquivos e configuração próprios. Matriz e filiais são estabelecimentos da mesma empresa.
+- Reutilize services e actions de `app/Domain`, models de `app/Models`, policies e componentes Blade/Livewire de `resources/views/components`.
+- Preserve as convenções de cada domínio. Evite abstrações e refatorações desnecessárias. Novas pastas de base e mudanças de dependências exigem autorização.
+- Confirme a versão antes de usar APIs de pacotes: `composer show --direct` ou `composer show <pacote>` para PHP, `package.json` e `package-lock.json` para JavaScript.
+- Crie arquivos de documentação somente quando solicitado.
 
-This application is a Laravel application running on PHP 8.5. Always use the APIs that match the installed major version of each package — do not assume a version.
+## Regras de negócio e integridade
 
-Before relying on a package's API, confirm its installed version:
-- PHP packages: run `composer show --direct` to list direct dependencies with versions, or `composer show <vendor/package>` for a single package.
-- JS packages: check `package.json` for the installed versions.
+- Altere regras de negócio somente com autorização explícita.
+- Preserve os fluxos do REP-P e do PTRP. Mantenha as marcações originais de `punch_events` imutáveis e registre correções pelo fluxo de tratamento do PTRP.
+- Preserve a sequência de NSR por estabelecimento, sua geração transacional, o histórico imutável do ARP e as trilhas de auditoria.
+- Respeite as permissões e o escopo de acesso por perfil, setor e vínculo. Valide e autorize no servidor, inclusive nas ações Livewire.
+- Respeite o bloqueio e os snapshots das competências fechadas. Use o fluxo autorizado e auditado de reabertura quando aplicável e preserve a integridade histórica.
+- Quando precisar mudar o esquema, crie migrations não destrutivas que preservem os dados existentes.
 
-## Conventions
+## Implementação
 
-- You must follow all existing code conventions used in this application. When creating or editing a file, check sibling files for the correct structure, approach, and naming.
-- Use descriptive names for variables and methods. For example, `isRegisteredForDiscounts`, not `discount()`.
-- Check for existing components to reuse before writing a new one.
+- Priorize interfaces simples, responsivas e consistentes com os componentes e layouts existentes. Mantenha o estado de negócio no servidor e use Alpine.js para interações locais.
+- Evite N+1, consultas redundantes e carregamento excessivo. Carregue relações e colunas conforme a necessidade do fluxo.
+- Use nomes descritivos, chaves em estruturas de controle, parâmetros e retornos tipados e casos de enum em TitleCase.
+- Use promoção de propriedades no construtor. Evite construtores vazios, salvo se privados. Prefira PHPDoc e documente o formato de arrays com array shapes. Reserve comentários internos para lógica excepcionalmente complexa.
+- Use `php artisan make:* --no-interaction` com as opções adequadas, inclusive `make:class` para classes genéricas. Ao criar models, inclua factories e seeders úteis e consulte o usuário sobre outros artefatos associados.
+- Use rotas nomeadas e `route()` para gerar links. Em APIs, prefira Eloquent API Resources e versionamento, seguindo a convenção das rotas existentes quando houver diferença.
+- Execute Artisan diretamente, sempre com `--no-interaction`. Consulte `php artisan list` e `php artisan <comando> --help` para opções.
+- Inspecione rotas com `php artisan route:list` e filtre com `--method`, `--name`, `--path`, `--except-vendor` ou `--only-vendor`. Consulte configuração com `php artisan config:show <chave>` ou em `config/`.
+- Prefira testes e comandos Artisan existentes para verificação. Se precisar depurar com Tinker, use `php artisan tinker --no-interaction --execute '...'` com aspas simples no argumento. Criação de registros via Tinker exige autorização.
 
-## Verification Scripts
+## Instalação local e build
 
-- Do not create verification scripts or tinker when tests cover that functionality and prove they work. Unit and feature tests are more important.
+- Use PHP 8.5, Composer 2 e Node.js 22.12 ou superior com npm. Habilite a extensão PDO do banco local e `pdo_sqlite` para os testes.
+- Para preparar um ambiente local novo, use `composer setup`. O script instala dependências, copia `.env.example` se necessário, gera a chave, aplica migrations com `--force` e compila os assets. Confira o banco local antes de executar. Preserve a `APP_KEY` de ambientes existentes.
+- Para instalação manual, execute `composer install` e `npm install --ignore-scripts`. Crie `.env` a partir de `.env.example` se ainda não existir e configure um banco local. Para SQLite, aponte para um arquivo local. Gere a chave inicial com `php artisan key:generate --no-interaction` e aplique `php artisan migrate --no-interaction`.
+- Para popular um banco local de desenvolvimento, o README documenta `php artisan migrate --seed --no-interaction`.
+- Compile os assets com `npm run build`. Em desenvolvimento, use `composer run dev` ou execute `php artisan serve --no-interaction` e `npm run dev` em terminais separados.
+- Se a interface não refletir as alterações ou o manifesto do Vite estiver ausente, rode `npm run build` ou use o servidor de desenvolvimento.
 
-## Application Structure & Architecture
+## Testes e entrega
 
-- Stick to existing directory structure; don't create new base folders without approval.
-- Do not change the application's dependencies without approval.
-
-## Frontend Bundling
-
-- If a frontend change doesn't show in the UI or you get a "Unable to locate file in Vite manifest" error, run `npm run build` or ask the user to run `npm run dev` or `composer run dev`.
-
-## Documentation Files
-
-- You must only create documentation files if explicitly requested by the user.
-
-=== boost rules ===
-
-# Laravel Boost
-
-## Project Rules
-
-- This project contains committed, area-grouped rules in `.ai/rules` when that directory exists, including path-scoped framework guidelines under `.ai/rules/boost`. Before you enter plan mode or create/edit any file, you MUST first: open @.ai/rules/index.md (it maps file globs to rule files), read every rule file whose globs cover the path(s) in scope, and run `grep -rin 'keyword' .ai/rules` to catch what a path match alone misses. Do not write code until you have read and are following every matching rule. If `.ai/rules` does not exist, continue without it.
-
-## Artisan
-
-- Run Artisan commands directly via the command line (e.g., `php artisan route:list`). Use `php artisan list` to discover available commands and `php artisan [command] --help` to check parameters.
-- Inspect routes with `php artisan route:list`. Filter with: `--method=GET`, `--name=users`, `--path=api`, `--except-vendor`, `--only-vendor`.
-- Read configuration values using dot notation: `php artisan config:show app.name`, `php artisan config:show database.default`. Or read config files directly from the `config/` directory.
-
-## Tinker
-
-- Execute PHP in app context for debugging and testing code. Do not create models without user approval, prefer tests with factories instead. Prefer existing Artisan commands over custom tinker code.
-- Always use single quotes to prevent shell expansion: `php artisan tinker --execute 'Your::code();'`
-  - Double quotes for PHP strings inside: `php artisan tinker --execute 'User::where("active", true)->count();'`
-
-=== php rules ===
-
-# PHP
-
-- Always use curly braces for control structures, even for single-line bodies.
-- Use PHP 8 constructor property promotion: `public function __construct(public GitHub $github) { }`. Do not leave empty zero-parameter `__construct()` methods unless the constructor is private.
-- Use explicit return type declarations and type hints for all method parameters: `function isAccessible(User $user, ?string $path = null): bool`
-- Use TitleCase for Enum keys: `FavoritePerson`, `BestLake`, `Monthly`.
-- Prefer PHPDoc blocks over inline comments. Only add inline comments for exceptionally complex logic.
-- Use array shape type definitions in PHPDoc blocks.
-
-=== deployments rules ===
-
-# Deployment
-
-- Laravel can be deployed using [Laravel Cloud](https://cloud.laravel.com/), which is the fastest way to deploy and scale production Laravel applications.
-
-=== tests rules ===
-
-# Test Enforcement
-
-- Add or update tests for behavior and logic changes when a test provides meaningful regression coverage.
-- Pure copy, styling, and layout-only changes do not require new or updated tests.
-- When test coverage applies, run the affected tests and ensure they pass.
-- Test the changed behavior and its important failure modes, but do not add tests beyond them.
-- Read the `testing-best-practices` skill before writing tests.
-
-=== laravel/core rules ===
-
-# Do Things the Laravel Way
-
-- Use `php artisan make:` commands to create new files (i.e. migrations, controllers, models, etc.). You can list available Artisan commands using `php artisan list` and check their parameters with `php artisan [command] --help`.
-- If you're creating a generic PHP class, use `php artisan make:class`.
-- Pass `--no-interaction` to all Artisan commands to ensure they work without user input. You should also pass the correct `--options` to ensure correct behavior.
-
-### Model Creation
-
-- When creating new models, create useful factories and seeders for them too. Ask the user if they need any other things, using `php artisan make:model --help` to check the available options.
-
-## APIs & Eloquent Resources
-
-- For APIs, default to using Eloquent API Resources and API versioning unless existing API routes do not, then you should follow existing application convention.
-
-## URL Generation
-
-- When generating links to other pages, prefer named routes and the `route()` function.
-
-## Testing
-
-- When creating models for tests, use the factories for the models. Check if the factory has custom states that can be used before manually setting up the model.
-- Faker: Use methods such as `$this->faker->word()` or `fake()->randomDigit()`. Follow existing conventions whether to use `$this->faker` or `fake()`.
-- When creating tests, make use of `php artisan make:test [options] {name}` to create a feature test, and pass `--unit` to create a unit test. Most tests should be feature tests.
-
-=== livewire/core rules ===
-
-# Livewire
-
-- Livewire allows you to build dynamic, reactive interfaces in PHP without writing JavaScript.
-- You can use Alpine.js for client-side interactions instead of JavaScript frameworks.
-- Keep state server-side so the UI reflects it. Validate and authorize in actions as you would in HTTP requests.
-
-=== pint/core rules ===
-
-# Laravel Pint Code Formatter
-
-- If you have modified any PHP files, you must run `vendor/bin/pint --dirty --format agent` before finalizing changes to ensure your code matches the project's expected style.
-- Do not run `vendor/bin/pint --test --format agent`, simply run `vendor/bin/pint --format agent` to fix any formatting issues.
-
-=== phpunit/core rules ===
-
-# PHPUnit
-
-- This project uses PHPUnit. Create tests with `php artisan make:test --phpunit {name}`.
-- Do not include the test suite directory in `{name}`. Use `SomeFeatureTest`, not `Feature/SomeFeatureTest`.
-- Read the `testing-best-practices` skill for guidance on coverage, naming, structure, dependency isolation, and review.
-
-## Running Tests
-
-- Run the narrowest set of tests that covers the change. Pass a file path or `--filter=testName` to `php artisan test --compact`.
-- Rerun a test after each change to it.
-- Run `vendor/bin/phpunit` to call the test runner directly. It accepts the same file path and `--filter=testName` arguments.
-
-</laravel-boost-guidelines>
+- Adicione ou atualize testes de regressão para mudanças funcionais. Cubra o comportamento alterado e os modos de falha relevantes. Mudanças apenas de texto, estilo ou layout dispensam testes novos.
+- Leia a skill `testing-best-practices` antes de escrever testes. Use `php artisan make:test --phpunit NomeDoTeste --no-interaction`, sem prefixar o diretório da suíte. Prefira testes de feature e acrescente `--unit` para testes unitários.
+- Use factories e seus estados disponíveis para dados de teste. Siga a convenção dos testes vizinhos para Faker. Evite scripts avulsos de verificação quando há cobertura por testes.
+- Suíte completa: `composer test` (limpa o cache de configuração antes de rodar) ou `php artisan test --no-interaction`. O `phpunit.xml` configura SQLite em memória.
+- Rode o menor conjunto que cobre a alteração e repita após ajustes: `php artisan test --compact --no-interaction tests/Feature/NomeDoTeste.php` ou use `--filter=nomeDoTeste`. `vendor/bin/phpunit` também aceita arquivo e `--filter`.
+- Aplique a formatação aos arquivos modificados. Para PHP, rode `vendor/bin/pint --dirty --format agent` antes de concluir. Use o Pint em modo de correção.
+- Deploy, resets destrutivos e alterações em produção exigem autorização explícita. Siga o guia de deploy do projeto quando autorizado. Laravel Cloud é uma opção de hospedagem Laravel.
+- Crie commits ou tags somente quando solicitado.
+- Na resposta final, informe de forma breve os arquivos alterados, os testes executados, os riscos e as pendências. Não reproduza o código completo.

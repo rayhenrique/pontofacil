@@ -1,0 +1,149 @@
+# PontoFácil 2.7 — baseline para simplificação operacional
+
+Esta etapa mapeia os fluxos atuais e registra a cobertura que protege a simplificação. As próximas entregas devem preservar a stack, a instalação single-tenant, o REP-P, o PTRP, o NSR por estabelecimento, o ARP e a trilha de auditoria.
+
+## Conferência mensal e relatórios
+
+- **Entradas** · [Conferência mensal](../resources/views/components/admin/monthly-review.blade.php), [relatórios](../resources/views/components/admin/reports.blade.php), [espelho](../resources/views/components/timesheet.blade.php), [folha de ponto](../resources/views/components/folha-ponto.blade.php), [controller de CSV, impressão e despacho](../app/Http/Controllers/MonthlyAttendanceReportController.php) e [layout de impressão](../resources/views/reports/monthly-consolidated-print.blade.php).
+- **Serviços e ações** · [MonthlyAttendanceReviewService](../app/Domain/PTRP/Services/MonthlyAttendanceReviewService.php), [MonthlyAttendanceReportService](../app/Domain/Attendance/Services/MonthlyAttendanceReportService.php), [MonthlyJourneyBatchService](../app/Domain/PTRP/Services/MonthlyJourneyBatchService.php), [MonthlyBatchContext](../app/Domain/PTRP/Services/MonthlyBatchContext.php), [TimesheetJourneyService](../app/Domain/PTRP/Services/TimesheetJourneyService.php), [ReviewMonthlyAttendanceAction](../app/Domain/PTRP/Actions/ReviewMonthlyAttendanceAction.php), [CloseMonthlyPeriodAction](../app/Domain/PTRP/Actions/CloseMonthlyPeriodAction.php) e [ReopenMonthlyPeriodAction](../app/Domain/PTRP/Actions/ReopenMonthlyPeriodAction.php).
+- **Models** · [MonthlyAttendanceReview](../app/Models/MonthlyAttendanceReview.php), [MonthlyAttendanceReportLog](../app/Models/MonthlyAttendanceReportLog.php), [ClosedPeriod](../app/Models/ClosedPeriod.php) e [ClosedPeriodEmployeeSnapshot](../app/Models/ClosedPeriodEmployeeSnapshot.php).
+- **Permissões** · `manageEmployees` admite RH/admin e gestor. O gestor confere e relata somente os servidores dos setores sob sua gestão. O histórico é filtrado pelo setor congelado, e o despacho passa pelo escopo do log. Fechar e reabrir são ações exclusivas do RH/admin. Espelho e folha também aplicam o escopo do servidor consultado.
+- **Preservar** · Triagem paginada por setor e seleção em lote restrita aos elegíveis. Ocorrências na conferência individual exigem ressalva. Mudanças nos insumos invalidam a conferência anterior. O fechamento exige conferências válidas e ausência de tratamentos pendentes na competência inteira. A reabertura exige motivo e mantém versões anteriores.
+- **Preservar nas saídas** · A competência aberta é provisória. O relatório definitivo vem dos snapshots da versão ativa, com hash, inclusive após transferência, alteração cadastral ou desativação. Snapshot faltante deve aparecer como histórico indisponível. Tela, CSV e impressão conservam os mesmos totais. O despacho registra encaminhamento à folha e tem trilha própria. O cálculo físico, diferenças classificadas e noturno mantêm seus significados próprios.
+- **Testes de referência** · `MonthlyAttendanceReviewTest`, `MonthlyAttendanceReportTest`, `ReportHistoryFidelityTest`, `AttendanceIntegrityTest`, `MonthlyApurationParityTest`, `ReviewFingerprintTest`, `ClosedPeriodSnapshotTest`, `MonthlyClosingProtectionTest`, `FrequencyControlClosingTest` e `FolhaPontoTest`.
+
+## Cadastro de servidores
+
+- **Entrada e integração** · [employees.blade.php](../resources/views/components/admin/employees.blade.php), [SectorScopeService](../app/Domain/Company/Services/SectorScopeService.php), [AssignWorkScheduleAction](../app/Domain/WorkSchedule/Actions/AssignWorkScheduleAction.php) e [EmployeeObserver](../app/Observers/EmployeeObserver.php), que integra mutações cadastrais ao ARP.
+- **Models** · [Employee](../app/Models/Employee.php), [User](../app/Models/User.php), [Sector](../app/Models/Sector.php), [Establishment](../app/Models/Establishment.php) e vínculos de escala e perfil normativo.
+- **Permissões** · `manageEmployees` admite RH/admin e gestor. O gestor tem escopo por setor, inclusive setores com múltiplos gestores. A atribuição de perfil normativo no cadastro é exclusiva do RH/admin.
+- **Preservar** · Cadastro funcional vinculado ao usuário, unicidade de CPF e e-mail, CPF mascarado na listagem, regime e carga horária estruturados, busca e filtros paginados no banco e integridade das vigências. Mudanças de lotação ou de cadastro devem preservar relatórios fechados e registros de auditoria.
+- **Testes de referência** · `EmployeesSearchFiltersPaginationTest`, `ManagerProfileTest`, `WorkScheduleVersioningAndLegalRegimesTest` e `ReportHistoryFidelityTest`.
+
+## Escalas e perfis normativos
+
+- **Entradas** · [shifts-management.blade.php](../resources/views/components/admin/shifts-management.blade.php) e [labor-rule-profiles.blade.php](../resources/views/components/admin/labor-rule-profiles.blade.php).
+- **Ações e serviços** · [ConfigureWorkScheduleAction](../app/Domain/WorkSchedule/Actions/ConfigureWorkScheduleAction.php), [AssignWorkScheduleAction](../app/Domain/WorkSchedule/Actions/AssignWorkScheduleAction.php), [GenerateCyclicShiftsAction](../app/Domain/WorkSchedule/Actions/GenerateCyclicShiftsAction.php), [SwapShiftsAction](../app/Domain/WorkSchedule/Actions/SwapShiftsAction.php), [ValidateShiftConflictsAction](../app/Domain/WorkSchedule/Actions/ValidateShiftConflictsAction.php), [FlexibleShiftService](../app/Domain/WorkSchedule/Services/FlexibleShiftService.php), [ShiftMidnightService](../app/Domain/WorkSchedule/Services/ShiftMidnightService.php) e [CalculateNightWorkAction](../app/Domain/LaborRules/Actions/CalculateNightWorkAction.php).
+- **Models** · [WorkSchedule](../app/Models/WorkSchedule.php), [WorkScheduleAssignment](../app/Models/WorkScheduleAssignment.php), [ShiftAssignment](../app/Models/ShiftAssignment.php), [LaborRuleProfile](../app/Models/LaborRuleProfile.php) e [EmployeeLaborRuleProfileAssignment](../app/Models/EmployeeLaborRuleProfileAssignment.php). `Employee` resolve escala e perfil pela data, com compatibilidade para vínculos legados.
+- **Permissões** · `manageSchedules` cobre RH/admin e gestor, limitado aos setores e servidores autorizados. `manageScheduleModels` e gestão de perfis normativos são exclusivas do RH/admin. Uma troca exige escopo sobre os dois lados.
+- **Preservar** · Jornada administrativa fixa, 12x36 diurna e noturna, reconhecimento de turno no 12x36 flexível e 24x72 quando autorizada. Manter vigências, validação de sobreposição e descanso, geração idempotente, plantões manuais e restrições de competência fechada. Perfil aprovado é versionado e regimes especiais dependem de autorização vigente e compatível. Manter continuidade de plantão na virada de dia/mês conforme a escala, fuso do estabelecimento e separação entre minutos físicos e equivalentes noturnos.
+- **Testes de referência** · `ScheduleManagementTest`, `WorkScheduleSimplifiedConfigurationTest`, `WorkScheduleVersioningAndLegalRegimesTest`, `WorkScheduleAndToleranceTest`, `LaborRuleProfileManagementTest`, `ScopeAuthorizationTest`, `CyclicShiftsAndPlanningTest`, `Flexible12x36ShiftTest`, `MidnightJourneyDelimitationTest`, `ShiftAssociationHardeningTest`, `NightWorkCalculationTest` e `PtrpScheduleAndNightIntegrationTest`.
+
+## Calendário e ocorrências
+
+- **Entradas** · [calendar.blade.php](../resources/views/components/admin/calendar.blade.php), [treatment-requests.blade.php](../resources/views/components/admin/treatment-requests.blade.php), [manual-adjustment.blade.php](../resources/views/components/admin/manual-adjustment.blade.php) e [modal compartilhado de ajustes](../resources/views/components/ptrp/point-adjustment-modal.blade.php).
+- **Ações e serviços** · [WorkCalendarService](../app/Domain/Calendar/Services/WorkCalendarService.php), [BrazilianHolidaysService](../app/Domain/Calendar/Services/BrazilianHolidaysService.php), [CalculateDailyJourneyAction](../app/Domain/PTRP/Actions/CalculateDailyJourneyAction.php), [RequestTreatmentEventAction](../app/Domain/PTRP/Actions/RequestTreatmentEventAction.php), [ApproveTreatmentEventAction](../app/Domain/PTRP/Actions/ApproveTreatmentEventAction.php), [RejectTreatmentEventAction](../app/Domain/PTRP/Actions/RejectTreatmentEventAction.php), [CancelTreatmentEventAction](../app/Domain/PTRP/Actions/CancelTreatmentEventAction.php) e [ApplyPointAdjustmentAction](../app/Domain/PTRP/Actions/ApplyPointAdjustmentAction.php).
+- **Models** · [CalendarEvent](../app/Models/CalendarEvent.php), [TreatmentEvent](../app/Models/TreatmentEvent.php), [PunchEvent](../app/Models/PunchEvent.php) e `Establishment`.
+- **Permissões** · Calendário e ajuste administrativo usam `manageTimeEntries` (RH/admin). Solicitações partem do próprio vínculo. `manageTreatments` admite RH/admin e gestor, com escopo de setor e segregação dos atos de aprovação/rejeição do gestor. Anexos têm autorização própria em [routes/web.php](../routes/web.php).
+- **Preservar** · O evento ativo mais específico determina o expediente, com precedência de estabelecimento sobre município, estado e âmbito nacional. Manter distinção entre feriado, ponto facultativo e suspensão/redução parcial, incluindo compensação e plantões previstos. O afastamento documentado segue o fluxo de abono (`AbsenceJustified`). A aprovação retira a falta integral abonada da apuração, e a revogação auditada pode revertê-la enquanto a competência admite alterações. Preservar marcações brutas e congelar calendário e tratamentos no fechamento.
+- **Testes de referência** · `CalendarLaboralTest`, `TreatmentEventWorkflowTest`, `TreatmentCancellationAndRevocationTest`, `TimesheetTreatmentRequestEnhancementTest`, `IntegratedJourneyAndSettlementAuditTest` e `MonthlyApurationParityTest`.
+
+## Dependências e lacunas
+
+- [routes/web.php](../routes/web.php), [UserPolicy](../app/Policies/UserPolicy.php) e [SectorScopeService](../app/Domain/Company/Services/SectorScopeService.php) formam a base de autorização. Preservar as verificações nas ações e nas exportações, além das rotas e componentes. No cadastro, revisar a autorização do registro de origem no salvamento. A abertura do formulário verifica a lotação atual e a gravação verifica o setor de destino.
+- Cadastro, calendário, escala, plantões, perfil vigente, marcações e tratamentos alimentam `CalculateDailyJourneyAction`. Conferência e relatório aberto compartilham o lote mensal. O fechamento persiste apuração, dados funcionais e insumos auditáveis. Manter a paridade diária/lote, o fingerprint e a fidelidade dos relatórios fechados.
+- O fechamento integra [destinação/compensação](../app/Domain/Settlement/Services/WorkTimeSettlementManager.php), banco de horas quando habilitado e os consumidores fiscais, como o [AEJ](../app/Domain/Compliance/AEJ). Preservar o fluxo sem banco de horas e os formatos e fontes do REP-P/PTRP.
+- Faltam testes de precedência entre eventos aplicáveis sobrepostos na mesma data nos caminhos direto e em lote e de autorização da gravação cadastral ao trocar lotação. A suíte SQLite cobre os contratos da aplicação. Locks e concorrência ainda precisam de validação em ambiente descartável com o mesmo motor de banco da instalação.
+- Os testes de desempenho cobrem orçamento de consultas e ausência de escritas na leitura mensal, processamento restrito à página selecionada, ausência de N+1 no cadastro e relatório fechado sem consultas de apuração ao vivo.
+
+## Baseline de testes
+
+Verificação direcionada com PHP 8.5, PHPUnit 12.5.37 e SQLite em memória (`phpunit.xml`). Os testes existentes já exercitam jornadas administrativas, 12x36, plantões noturnos, feriados, cálculo diário de abono, fechamento, reabertura e histórico. Foi adicionado um único teste em [MonthlyApurationParityTest](../tests/Feature/MonthlyApurationParityTest.php), que verifica a falta enquanto o abono está pendente, a redução depois da aprovação e a preservação dos totais e da referência do tratamento no fechamento.
+
+| Execução | Resultado |
+| --- | --- |
+| 30 classes relacionadas via filtro, antes do teste novo | 411 testes, 398 aprovados, 13 falhas e 11.604 asserções |
+| Reexecução das seis classes com falhas | 107 testes, 94 aprovados, as mesmas 13 falhas e 781 asserções |
+| `php vendor/bin/phpunit --filter=test_approved_absence_is_excluded_from_reported_absences_after_monthly_closing tests/Feature/MonthlyApurationParityTest.php` | 1 teste, 5 asserções, aprovado |
+| `php vendor/bin/phpunit tests/Feature/MonthlyApurationParityTest.php` após o Pint | 14 testes, 9.638 asserções, aprovados |
+| `php vendor/bin/pint --dirty --format agent` | Aprovado |
+
+O runner direto foi usado porque `artisan test --compact --no-interaction` repassou `--no-interaction` ao PHPUnit e o runner rejeitou a opção antes de executar os testes.
+
+O filtro da execução ampla pode ser reproduzido assim.
+
+```powershell
+$classes = @(
+    'CalendarLaboral', 'ClosedPeriodSnapshot', 'CyclicShiftsAndPlanning',
+    'EmployeesSearchFiltersPagination', 'Flexible12x36Shift', 'FolhaPonto',
+    'FrequencyControlClosing', 'LaborRuleProfileManagement', 'ManagerProfile',
+    'MidnightJourneyDelimitation', 'MonthlyApurationParity', 'MonthlyAttendanceReport',
+    'MonthlyAttendanceReview', 'MonthlyClosingProtection', 'NightWorkCalculation',
+    'PtrpScheduleAndNightIntegration', 'ReportHistoryFidelity', 'ReviewFingerprint',
+    'ScheduleManagement', 'ScopeAuthorization', 'ShiftAssociationHardening',
+    'TimesheetSecurityAndPtrp', 'TreatmentCancellationAndRevocation', 'TreatmentEventWorkflow',
+    'WorkScheduleAndTolerance', 'WorkScheduleSimplifiedConfiguration', 'WorkScheduleVersioningAndLegalRegimes',
+    'IntegratedJourneyAndSettlementAudit', 'TimesheetTreatmentRequestEnhancement', 'AttendanceIntegrity'
+)
+php vendor/bin/phpunit --filter "($($classes -join '|'))Test"
+```
+
+### Falhas reproduzidas
+
+| Classe | Falhas observadas |
+| --- | --- |
+| [FolhaPontoTest](../tests/Feature/FolhaPontoTest.php) | 4 nos cenários 18, 19, 24 e 26. Batidas manuais aprovadas, pendência de saída e divergência de totais entre espelho, folha e PTRP. |
+| [MidnightJourneyDelimitationTest](../tests/Feature/MidnightJourneyDelimitationTest.php) | 3 nos cenários 10, 11 e 12. Múltiplos intervalos após meia-noite e delimitação sem plantão válido ou com plantão cancelado. |
+| [MonthlyAttendanceReportTest](../tests/Feature/MonthlyAttendanceReportTest.php) | 1 no despacho Livewire. O teste esperava 10/2026 e o log gravou 12/2026, mês corrente na execução. |
+| [NightWorkCalculationTest](../tests/Feature/NightWorkCalculationTest.php) | 1 na validação da modalidade 24x72. O teste esperava uma lista de validações preenchida e recebeu uma lista vazia. |
+| [TimesheetTreatmentRequestEnhancementTest](../tests/Feature/TimesheetTreatmentRequestEnhancementTest.php) | 3 na abertura do modal contextual, no vínculo da marcação desconsiderada e na prevenção de duplicidade. |
+| [TreatmentEventWorkflowTest](../tests/Feature/TreatmentEventWorkflowTest.php) | 1 na inclusão de saída manual aprovada. A jornada permaneceu incompleta. |
+
+## Triagem das 13 falhas
+
+| Casos | Classificação e causa raiz | Correção ou pendência |
+| --- | --- | --- |
+| Folha 18, 19, 24 e 26 e aprovação de saída manual (5) | **Fixture inadequada.** Os tratamentos não informavam a direção. A sequência efetiva usa `new_value_json.direction` e interpreta a omissão como entrada. | Informada a direção de cada batida conforme o cenário original. Permanecem as expectativas de pareamento, status e minutos. |
+| Despacho no relatório mensal (1) | **Configuração inadequada do teste.** O componente lê a competência da query string. O teste enviava parâmetros de montagem e o componente adotava o mês corrente. | A competência 10/2026 passa pela query string. O teste continua verificando a mesma competência e observação no log. |
+| Modal, desconsideração e duplicidade no espelho (3) | **Teste desatualizado.** Os casos chamavam o formulário antigo e consultavam seu estado. O espelho usa o modal compartilhado de ajustes. | Os testes seguem as ações e os campos usados na tela. Mantidas as verificações do contexto, vínculo com a marcação bruta, preservação do registro, recusa do duplicado e unicidade da solicitação. A recusa é conferida na mensagem do evento exibido pelo modal. |
+| Virada com intervalo, cenário 10 (1) | **Defeito funcional.** O dia do início já contabilizava o retorno da ceia de um plantão autorizado, mas o dia seguinte exigia que a última batida da véspera fosse uma entrada. Isso fazia os mesmos 390 minutos entrarem nos dois dias. | A apuração do dia seguinte reconhece a volta de intervalo dentro do plantão formal autorizado quando há entrada registrada no plantão e saída posterior antes da meia-noite. A atribuição ao dia do início, os limites do plantão e a heurística para sequência aberta foram preservados. |
+| Virada sem plantão e com plantão cancelado, cenários 11 e 12 (2) | **Divergência de regra de negócio.** A heurística incluída em `f57cae0` equiparava a entrada noturna em aberto a uma jornada autorizada. Os testes exigiam interromper o pareamento. | Decisão aprovada na etapa seguinte. Preservar o par e encaminhar a divergência à conferência. |
+| Perfil CLT padrão e modalidade 24x72 (1) | **Divergência de regra de negócio.** O teste espera advertência com o perfil CLT padrão, cuja lista de modalidades passou a incluir 24x72 em `f57cae0`. | Decisão aprovada na etapa seguinte. Exigir perfil específico e preservar a advertência. |
+
+Nenhuma incompatibilidade de ambiente foi comprovada nas 13 falhas. A escolha do mês corrente no teste do despacho veio do modo como a competência era enviada ao componente.
+
+### Verificação da triagem
+
+- Execução inicial das seis classes, antes da correção · 107 testes, 94 aprovados, as mesmas 13 falhas e 781 asserções.
+- Execução direcionada após o Pint · os 10 casos corrigidos e os 14 testes de paridade mensal passaram, com 9.712 asserções no total.
+- Suíte completa (`php vendor/bin/phpunit`) · 801 testes, 797 aprovados, 4 falhas e 13.776 asserções. As três divergências da tabela permanecem.
+- A quarta falha, observada fora das seis classes da baseline, foi `test_fluxo_a_jornada_comum_virada_meia_noite_e_independencia`. Isoladamente, o caso falhou na mesma asserção com as duas versões da ação. A análise foi feita na etapa seguinte.
+- `php vendor/bin/pint --dirty --format agent` e `git diff --check` concluídos.
+
+## Resolução das quatro falhas restantes
+
+### Continuidade e autorização
+
+- [CalculateDailyJourneyAction](../app/Domain/PTRP/Actions/CalculateDailyJourneyAction.php) conserva a janela noturna existente. Sem plantão ou período noturno programado, apenas a primeira batida seguinte pode encerrar a entrada em aberto, se for uma saída dentro da janela. Uma nova entrada permanece no próprio dia. A escala semanal com período noturno explícito e o plantão ativo autorizado mantêm o tratamento próprio.
+- No 12x36 flexível, o reconhecimento do turno continua. A apuração deixou de criar um plantão a partir das batidas quando não há programação ativa. Isso também impede substituir um plantão cancelado. Os testes [Flexible12x36ShiftTest](../tests/Feature/Flexible12x36ShiftTest.php) verificam o reconhecimento diurno e noturno sem criação automática.
+- [CalculatedJourney](../app/Domain/PTRP/DTOs/CalculatedJourney.php) distingue falta de marcação de falta de autorização. O tempo físico permanece no total trabalhado. A destinação do dia fica pendente no mecanismo existente, sem saldo definitivo, crédito, débito, compensação ou envio automático à folha. O [espelho](../app/Domain/PTRP/Services/TimesheetJourneyService.php) sinaliza a pendência e a [conferência aberta](../app/Domain/PTRP/Services/MonthlyAttendanceReviewService.php) apresenta a ocorrência datada. O saldo bruto da conferência continua sendo trabalhado menos previsto.
+- **Cenário 11** de [MidnightJourneyDelimitationTest](../tests/Feature/MidnightJourneyDelimitationTest.php). A saída das 07h existe, portanto a expectativa de saída ausente nos dois dias era incorreta. Das 19h às 07h são 720 minutos pendentes no dia de início. Das 08h às 12h são 240 minutos independentes. O espelho contava a saída duas vezes, somando cinco batidas. Agora soma quatro pela data de registro.
+- **Cenário 12** do mesmo teste. Cancelar o plantão mantém as duas batidas e os 720 minutos registrados. A expectativa de saída faltante deu lugar à divergência de autorização. O dia seguinte recebe zero minutos do par e o cancelamento permanece.
+
+### Modalidade 24x72 e competência do espelho
+
+- [LaborRuleProfile](../app/Models/LaborRuleProfile.php) exclui 24x72 do padrão CLT e recusa a autorização mesmo se a configuração legada listar a modalidade. [Employee](../app/Models/Employee.php) e [MonthlyBatchContext](../app/Domain/PTRP/Services/MonthlyBatchContext.php) evitam usar um perfil CLT específico que permite 24x72 como padrão de quem não tem vínculo com ele. A avaliação jurídica da aplicabilidade do fundamento cabe ao responsável pela aprovação do perfil.
+- [ShiftMidnightService](../app/Domain/WorkSchedule/Services/ShiftMidnightService.php) verifica o tipo 24x72 mesmo com uma escala genérica vinculada. A janela de um [plantão](../app/Models/ShiftAssignment.php) ativo 24x72 permite preservar o tempo físico na falta de autorização normativa. Nesse caso os 1.440 minutos ficam pendentes e não se repetem na manhã seguinte, tanto no cálculo individual quanto no lote.
+- A advertência de [NightWorkCalculationTest](../tests/Feature/NightWorkCalculationTest.php) foi mantida. Os cenários autorizados em [ShiftAssociationHardeningTest](../tests/Feature/ShiftAssociationHardeningTest.php) e [PtrpScheduleAndNightIntegrationTest](../tests/Feature/PtrpScheduleAndNightIntegrationTest.php) usam perfil específico vinculado, com fundamento fictício de teste. Permanecem as expectativas de horas, intervalos e trabalho noturno.
+- **Quarta falha, configuração do teste.** [RegressionConsistencyJourneyAndAdjustmentsTest](../tests/Feature/RegressionConsistencyJourneyAndAdjustmentsTest.php) criava as batidas em outubro de 2026 e abria o espelho no mês corrente. A montagem agora informa 10/2026, mantendo as verificações de 04h e 08h.
+
+As correções se aplicam ao cálculo aberto. Não há migração, regravação de perfis, recálculo de snapshots fechados nem edição de marcações originais, NSR, ARP ou tratamentos históricos. Antes da implantação, conferir com RH os vínculos 24x72 que dependiam do perfil padrão e os plantões flexíveis sem programação.
+
+### Verificação das quatro correções
+
+- O filtro de PHPUnit abrangeu `MidnightJourneyDelimitationTest`, `ShiftAssociationHardeningTest`, `NightWorkCalculationTest`, `PtrpScheduleAndNightIntegrationTest`, `Flexible12x36ShiftTest`, `RegressionConsistencyJourneyAndAdjustmentsTest`, `MonthlyApurationParityTest` e os casos com 12x36 ou 24x72 no nome.
+- A classe de delimitação passou isolada (18 testes). O filtro passou em cinco execuções consecutivas com relatório JUnit (125 testes, 10.139 asserções por execução), incluindo os 14 de paridade mensal sem alterações nesta etapa.
+- Baseline final das etapas 00 a 01.2 · 802 testes aprovados, 13.837 asserções. A suíte completa rodou com `php vendor/bin/phpunit --log-junit`, arquivo temporário e SQLite em memória.
+- **Intermitência a acompanhar.** Antes da captura JUnit, uma execução direcionada registrou 124/125 e uma completa registrou 801/802. Em ambas faltaram três asserções. Os resumos capturados não identificaram o caso. Não foi possível confirmar uma causa comum. As repetições com relatório individual passaram sem mudanças no código ou nas expectativas.
+- `php vendor/bin/pint --dirty --format agent` e `git diff --check` passaram.
+
+## Checklist das próximas etapas
+
+- [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.
+- [x] Triar as 13 falhas da baseline e corrigir as causas comprovadas que preservam as regras vigentes.
+- [x] Separar continuidade física de autorização e retirar a permissão automática de 24x72 do perfil CLT padrão.
+- [ ] Conferir com RH os vínculos 24x72 que dependiam do perfil CLT padrão e identificar o perfil específico aplicável a cada vínculo.
+- [ ] Separar as mudanças de navegação/apresentação dos fluxos de aprovação, vigência, conferência e fechamento. Preservar serviços, actions e permissões existentes.
+- [ ] Na alteração de cadastro ou calendário, cobrir a lacuna específica que tocar a entrega. Conferir o escopo de origem e destino na edição cadastral e a precedência territorial quando houver sobreposição.
+- [ ] Validar com dados fictícios jornada administrativa, 12x36 diurna e noturna, feriado, afastamento aprovado e competência fechada/reaberta. Conferir os totais do espelho, CSV e impressão com RH e gestores.
+- [ ] Reexecutar os testes direcionados, conferir os limites de consultas dos módulos afetados e validar concorrência de fechamento em ambiente isolado com o mesmo motor de banco da instalação.
