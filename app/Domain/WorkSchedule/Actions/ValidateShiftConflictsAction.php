@@ -11,6 +11,8 @@ use Illuminate\Support\Collection;
 
 class ValidateShiftConflictsAction
 {
+    public const MAX_REST_HOURS = 72;
+
     /**
      * Valida conflitos, sobreposições e descansos interjornada para os plantões de um colaborador.
      *
@@ -71,41 +73,12 @@ class ValidateShiftConflictsAction
                 ];
             }
 
-            // Checagens com o próximo plantão
             if ($i + 1 < $total) {
-                /** @var ShiftAssignment $next */
-                $next = $shiftsList[$i + 1];
-
-                // 3. Sobreposição física de horários
-                if ($current->overlapsWith($next->start_at_utc, $next->end_at_utc)) {
-                    $conflicts[] = [
-                        'type' => 'overlap',
-                        'shift_a_id' => $current->id,
-                        'shift_b_id' => $next->id,
-                        'message' => "Sobreposição crítica entre o plantão de {$current->start_at_local->format('d/m H:i')} a {$current->end_at_local->format('d/m H:i')} e o plantão de {$next->start_at_local->format('d/m H:i')} a {$next->end_at_local->format('d/m H:i')}.",
-                    ];
-                }
-
-                // 4. Descanso Mínimo Interjornada
-                $restHours = round($current->end_at_utc->diffInMinutes($next->start_at_utc, false) / 60, 2);
-
-                $is12x36 = $current->shift_type === ShiftType::Shift12x36 || $current->isFlexible()
-                    || $next->shift_type === ShiftType::Shift12x36 || $next->isFlexible();
-                $requiredRest = match (true) {
-                    $current->shift_type === ShiftType::Shift24x72 || $next->shift_type === ShiftType::Shift24x72 => 72,
-                    $is12x36 => 36,
-                    default => 11, // CLT Art. 66
-                };
-
-                if ($restHours < $requiredRest && $restHours >= 0) {
-                    $warnings[] = [
-                        'type' => 'insufficient_rest',
-                        'shift_a_id' => $current->id,
-                        'shift_b_id' => $next->id,
-                        'rest_hours' => $restHours,
-                        'required_hours' => $requiredRest,
-                        'message' => "Descanso interjornada insuficiente ({$restHours}h apuradas vs. {$requiredRest}h exigidas) entre o plantão de {$current->start_at_local->format('d/m')} e o de {$next->start_at_local->format('d/m')}.",
-                    ];
+                $issue = $this->between($current, $shiftsList[$i + 1]);
+                if (($issue['type'] ?? null) === 'overlap') {
+                    $conflicts[] = $issue;
+                } elseif ($issue !== null) {
+                    $warnings[] = $issue;
                 }
             }
         }
@@ -115,5 +88,49 @@ class ValidateShiftConflictsAction
             'conflicts' => $conflicts,
             'warnings' => $warnings,
         ];
+    }
+
+    /**
+     * @return array{type: string, shift_a_id: int, shift_b_id: int, message: string, rest_hours?: float, required_hours?: int}|null
+     */
+    public function between(ShiftAssignment $current, ShiftAssignment $next): ?array
+    {
+        if ($current->start_at_utc->gt($next->start_at_utc)) {
+            [$current, $next] = [$next, $current];
+        }
+
+        if ($current->overlapsWith($next->start_at_utc, $next->end_at_utc)) {
+            return [
+                'type' => 'overlap',
+                'shift_a_id' => $current->id,
+                'shift_b_id' => $next->id,
+                'message' => "Sobreposição crítica entre o plantão de {$current->start_at_local->format('d/m H:i')} a {$current->end_at_local->format('d/m H:i')} e o plantão de {$next->start_at_local->format('d/m H:i')} a {$next->end_at_local->format('d/m H:i')}.",
+            ];
+        }
+
+        $restHours = round($current->end_at_utc->diffInMinutes($next->start_at_utc, false) / 60, 2);
+
+        $currentType = $current->effectiveShiftType();
+        $nextType = $next->effectiveShiftType();
+        $is12x36 = $currentType === ShiftType::Shift12x36 || $current->isFlexible()
+            || $nextType === ShiftType::Shift12x36 || $next->isFlexible();
+        $requiredRest = match (true) {
+            $currentType === ShiftType::Shift24x72 || $nextType === ShiftType::Shift24x72 => self::MAX_REST_HOURS,
+            $is12x36 => 36,
+            default => 11, // CLT Art. 66
+        };
+
+        if ($restHours < $requiredRest && $restHours >= 0) {
+            return [
+                'type' => 'insufficient_rest',
+                'shift_a_id' => $current->id,
+                'shift_b_id' => $next->id,
+                'rest_hours' => $restHours,
+                'required_hours' => $requiredRest,
+                'message' => "Descanso interjornada insuficiente ({$restHours}h apuradas vs. {$requiredRest}h exigidas) entre o plantão de {$current->start_at_local->format('d/m')} e o de {$next->start_at_local->format('d/m')}.",
+            ];
+        }
+
+        return null;
     }
 }

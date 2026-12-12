@@ -7,8 +7,13 @@ use App\Domain\PTRP\Actions\CalculateDailyJourneyAction;
 use App\Domain\WorkSchedule\Actions\AssignWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\ConfigureWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\GenerateCyclicShiftsAction;
+use App\Domain\WorkSchedule\Actions\SwapShiftsAction;
+use App\Domain\WorkSchedule\Actions\ValidateShiftConflictsAction;
+use App\Domain\WorkSchedule\Services\ShiftMidnightService;
 use App\Enums\LegalRegime;
+use App\Enums\ShiftOrigin;
 use App\Enums\ShiftStatus;
+use App\Enums\ShiftType;
 use App\Enums\UserRole;
 use App\Enums\WorkScheduleModality;
 use App\Models\ClosedPeriod;
@@ -22,8 +27,10 @@ use App\Models\User;
 use App\Models\WorkSchedule;
 use App\Models\WorkScheduleAssignment;
 use Carbon\Carbon;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
@@ -882,5 +889,317 @@ class ScheduleManagementTest extends TestCase
         DB::disableQueryLog();
         $this->assertLessThan(15, count($queries));
         $this->assertDatabaseCount('shift_assignments', 31);
+    }
+
+    private function plannedShift(Employee $employee, WorkSchedule $schedule, string $date): ShiftAssignment
+    {
+        return app(GenerateCyclicShiftsAction::class)->execute(
+            $employee, $schedule, $date, $date, $date, assignedBy: $this->adminUser,
+        )->sole();
+    }
+
+    public function test_swap_rechecks_both_profiles_on_the_day_of_the_12x36_shift(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-05'));
+        $owner = $this->createEmployee('Titular diurno', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Substituto diurno', $this->sectorA, LegalRegime::MunicipalStatutory);
+        LaborRuleProfile::createMunicipalStatutoryProfile(
+            'Perfil temporário', 'temporario', 'Fundamento fictício',
+            attributes: ['effective_until' => '2026-10-06'],
+        );
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $shift = app(GenerateCyclicShiftsAction::class)->execute(
+            $owner, $schedule, '2026-10-05', '2026-10-05', '2026-10-07', assignedBy: $this->adminUser,
+        )->last();
+        $this->assertSame('2026-10-07', $shift->start_at_local->toDateString());
+        $this->assertNull($schedule->modalityAuthorizationErrorFor($owner, today()));
+        $this->assertNotNull($schedule->modalityAuthorizationErrorFor($owner, $shift->start_at_local));
+        $this->assertNull($schedule->modalityAuthorizationErrorFor($replacement, today()));
+        $this->assertNotNull($schedule->modalityAuthorizationErrorFor($replacement, $shift->start_at_local));
+
+        Livewire::actingAs($this->managerA)->test('admin.shifts-management')
+            ->call('openSwapModal', $shift->id)
+            ->set('swap_replacement_employee_id', $replacement->id)
+            ->set('swap_reason', 'Cobertura de turno')
+            ->call('executeSwap')->assertHasErrors('swap_shift')->assertSet('showSwapModal', true)
+            ->assertSee('Titular diurno em 07/10/2026');
+
+        $this->assertSame(ShiftStatus::Scheduled, $shift->refresh()->status);
+        $this->assertSame(0, $replacement->shiftAssignments()->count());
+
+        $authorized = $this->createEmployee('Titular CLT', $this->sectorA);
+        $other = $this->plannedShift($authorized, $schedule, '2026-10-07');
+        $this->assertSwapRejected($other, $replacement, 'Substituto diurno em 07/10/2026');
+    }
+
+    public function test_swap_rejects_24x72_for_standard_clt_before_scheduling(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-08'));
+        $owner = $this->createEmployee('Titular municipal', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Substituto CLT', $this->sectorA);
+        LaborRuleProfile::createMunicipalStatutoryProfile('Perfil de teste', 'municipal', 'Fundamento fictício');
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift24h([]);
+        $shift = $this->plannedShift($owner, $schedule, '2026-10-06');
+        $this->assertNotNull($schedule->modalityAuthorizationErrorFor($replacement, $shift->start_at_local));
+
+        $this->assertSwapRejected($shift, $replacement, 'requer autorização normativa específica');
+        $this->assertSame(0, $replacement->shiftAssignments()->count());
+    }
+
+    public function test_swap_preserves_manual_24x72_and_rejects_unauthorized_night_continuity(): void
+    {
+        $owner = $this->createEmployee('Titular manual', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Substituto manual', $this->sectorA);
+        LaborRuleProfile::createMunicipalStatutoryProfile('Perfil de teste', 'municipal', 'Fundamento fictício');
+        $shift = ShiftAssignment::create([
+            'employee_id' => $owner->id, 'origin' => ShiftOrigin::ManualAssignment,
+            'shift_type' => ShiftType::Shift24x72, 'crosses_midnight' => true,
+            'start_at_local' => '2026-10-06 07:00:00', 'end_at_local' => '2026-10-07 07:00:00',
+            'start_at_utc' => '2026-10-06 10:00:00', 'end_at_utc' => '2026-10-07 10:00:00',
+        ]);
+        $midnight = app(ShiftMidnightService::class);
+        $this->assertTrue($midnight->isAuthorizedCrossMidnightShift($shift, $owner));
+        $this->assertFalse($replacement->getLaborRuleProfileForDate($shift->start_at_local)->isModalityAllowed('24x72'));
+
+        $this->assertSwapRejected($shift, $replacement, 'não está autorizada');
+        $this->assertSame(0, $replacement->shiftAssignments()->count());
+
+        $authorized = $this->createEmployee('Substituto municipal', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $assigned = app(SwapShiftsAction::class)->execute($shift, $authorized, 'Cobertura manual', $this->adminUser);
+        $this->assertSame(ShiftType::Shift24x72, $assigned->shift_type);
+        $this->assertSame(ShiftOrigin::Swap, $assigned->origin);
+        $this->assertNull($assigned->work_schedule_id);
+        $this->assertTrue($assigned->isOvernight24x72());
+        $this->assertTrue($midnight->isAuthorizedCrossMidnightShift($assigned, $authorized));
+    }
+
+    public function test_swap_rejects_closed_start_and_end_months_of_a_night_shift(): void
+    {
+        $owner = $this->createEmployee('Titular noturno', $this->sectorA);
+        $replacement = $this->createEmployee('Substituto noturno', $this->sectorA);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h(['start_time' => '19:00', 'end_time' => '07:00']);
+        $crossing = $this->plannedShift($owner, $schedule, '2026-10-31');
+        $closed = $this->plannedShift($owner, $schedule, '2026-11-02');
+        ClosedPeriod::create([
+            'year' => 2026, 'month' => 11, 'status' => 'closed', 'snapshot_version' => 1,
+            'closed_by' => $this->adminUser->id, 'closed_at' => now(),
+        ]);
+
+        $this->assertSwapRejected($crossing, $replacement, 'competência já fechada (11/2026)');
+
+        Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openSwapModal', $closed->id)
+            ->set('swap_replacement_employee_id', $replacement->id)
+            ->set('swap_reason', 'Cobertura de novembro')
+            ->call('executeSwap')->assertHasErrors('swap_shift')->assertSee('competência já fechada');
+        $this->assertSame(ShiftStatus::Scheduled, $closed->refresh()->status);
+        $this->assertSame(0, $replacement->shiftAssignments()->count());
+    }
+
+    public function test_swap_blocks_overlaps_and_insufficient_rest_including_previous_swaps(): void
+    {
+        $owner = $this->createEmployee('Titular da equipe', $this->sectorA);
+        $replacement = $this->createEmployee('Substituto da equipe', $this->sectorA);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $first = $this->plannedShift($owner, $schedule, '2026-10-05');
+        $prior = app(SwapShiftsAction::class)->execute($first, $replacement, 'Cobertura anterior', $this->adminUser);
+        $other = $this->createEmployee('Outro titular', $this->sectorA);
+        $overlap = $this->plannedShift($other, $schedule, '2026-10-05');
+        $next = $this->plannedShift($other, $schedule, '2026-10-06');
+        $before = $this->plannedShift($other, $schedule, '2026-10-04');
+
+        $this->assertSwapRejected($overlap, $replacement, 'Sobreposição');
+        $this->assertSwapRejected($next, $replacement, '36h exigidas');
+        $this->assertSwapRejected($before, $replacement, '36h exigidas');
+        $this->assertSame($prior->id, $replacement->shiftAssignments()->active()->sole()->id);
+    }
+
+    public function test_swap_rejects_a_cancelled_source_from_an_already_open_form(): void
+    {
+        $owner = $this->createEmployee('Titular indisponível', $this->sectorA);
+        $replacement = $this->createEmployee('Substituto disponível', $this->sectorA);
+        $shift = $this->plannedShift($owner, app(ConfigureWorkScheduleAction::class)->createShift12h([]), '2026-10-06');
+        $form = Livewire::actingAs($this->adminUser)->test('admin.shifts-management')->call('openSwapModal', $shift->id);
+        $shift->update(['status' => ShiftStatus::Cancelled]);
+
+        $form->set('swap_replacement_employee_id', $replacement->id)
+            ->set('swap_reason', 'Formulário anterior ao cancelamento')
+            ->call('executeSwap')->assertHasErrors('swap_shift')->assertSee('Somente plantões ativos');
+
+        $this->assertSame(ShiftStatus::Cancelled, $shift->refresh()->status);
+        $this->assertSame(0, $replacement->shiftAssignments()->count());
+    }
+
+    public function test_conflict_review_distinguishes_assignment_gaps_and_closed_months_in_one_batch(): void
+    {
+        $this->travelTo(Carbon::parse('2026-09-01'));
+        $employee = $this->createEmployee('Servidor com vigências', $this->sectorA);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $assign = app(AssignWorkScheduleAction::class);
+        $assign->execute($employee, $schedule, '2026-10-28', '2026-10-29', assignedBy: $this->adminUser);
+        $assign->execute($employee, $schedule, '2026-11-01', assignedBy: $this->adminUser);
+        $this->assertNull($employee->refresh()->work_schedule_id);
+        $this->plannedShift($employee, $schedule, '2026-10-29');
+        $gap = $this->plannedShift($employee, $schedule, '2026-10-31');
+        $closed = $this->plannedShift($employee, $schedule, '2026-11-02');
+        ClosedPeriod::create([
+            'year' => 2026, 'month' => 11, 'status' => 'closed', 'snapshot_version' => 1,
+            'closed_by' => $this->adminUser->id, 'closed_at' => now(),
+        ]);
+
+        $report = app(ValidateShiftConflictsAction::class)->execute($employee);
+
+        $this->assertSame(['closed_period'], array_column($report['conflicts'], 'type'));
+        $this->assertSame([$closed->id], array_column($report['conflicts'], 'shift_id'));
+        $this->assertSame(['out_of_assignment_period'], array_column($report['warnings'], 'type'));
+        $this->assertSame([$gap->id], array_column($report['warnings'], 'shift_id'));
+
+        $replacement = $this->createEmployee('Cobertura entre vigências', $this->sectorA);
+        $this->assertSwapRejected($closed, $replacement, '11/2026');
+        $assigned = app(SwapShiftsAction::class)->execute($gap, $replacement, 'Competência em aberto', $this->adminUser);
+        $this->assertSame('2026-10-31', $assigned->start_at_local->toDateString());
+        $this->assertSame(ShiftStatus::Scheduled, $closed->refresh()->status);
+    }
+
+    public function test_reciprocal_swap_excludes_only_outgoing_shifts_and_preserves_both_journeys(): void
+    {
+        $owner = $this->createEmployee('Titular A', $this->sectorA);
+        $replacement = $this->createEmployee('Titular B', $this->sectorA);
+        $config = app(ConfigureWorkScheduleAction::class);
+        $day = $this->plannedShift($owner, $config->createShift12h([]), '2026-10-31');
+        $night = $this->plannedShift($replacement, $config->createShift12h([
+            'start_time' => '19:00', 'end_time' => '07:00', 'break_minutes' => 30,
+        ]), '2026-10-31');
+
+        $this->assertSwapRejected($day, $replacement, '36h exigidas');
+        $receivedDay = app(SwapShiftsAction::class)->execute($day, $replacement, 'Permuta de turnos', $this->managerA, $night);
+        $receivedNight = $owner->shiftAssignments()->active()->sole();
+
+        $this->assertSame($receivedDay->id, $replacement->shiftAssignments()->active()->sole()->id);
+        $this->assertSame(ShiftStatus::Swapped, $day->refresh()->status);
+        $this->assertSame(ShiftStatus::Swapped, $night->refresh()->status);
+        $this->assertSame($day->work_schedule_id, $receivedDay->work_schedule_id);
+        $this->assertSame($night->work_schedule_id, $receivedNight->work_schedule_id);
+        $this->assertSame('2026-11-01 07:00', $receivedNight->end_at_local->format('Y-m-d H:i'));
+        $this->assertSame(690, $receivedNight->expected_work_minutes);
+        $this->assertSame('night', $receivedNight->recognized_turn);
+        $this->assertSame($this->managerA->id, $receivedNight->assigned_by);
+        $this->assertSame($replacement->id, $receivedNight->swapped_with_employee_id);
+        $this->assertStringContainsString($night->shift_code, $receivedNight->notes);
+        $this->assertTrue(app(ShiftMidnightService::class)->isAuthorizedCrossMidnightShift($receivedNight, $owner));
+    }
+
+    public function test_reciprocal_swap_checks_the_return_leg_on_its_own_date(): void
+    {
+        $owner = $this->createEmployee('Servidor temporário', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Servidor permanente', $this->sectorA);
+        LaborRuleProfile::createMunicipalStatutoryProfile(
+            'Autorização temporária', 'temporaria', 'Fundamento fictício', attributes: ['effective_until' => '2026-10-06'],
+        );
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $first = $this->plannedShift($owner, $schedule, '2026-10-05');
+        $second = $this->plannedShift($replacement, $schedule, '2026-10-07');
+
+        $this->assertSwapRejected($first, $replacement, 'Servidor temporário em 07/10/2026', $second);
+    }
+
+    public function test_reciprocal_swap_rolls_back_the_first_transfer_if_the_second_insert_fails(): void
+    {
+        $owner = $this->createEmployee('Servidor A', $this->sectorA);
+        $replacement = $this->createEmployee('Servidor B', $this->sectorA);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $first = $this->plannedShift($owner, $schedule, '2026-10-05');
+        $second = $this->plannedShift($replacement, $schedule, '2026-10-07');
+        Event::listen('eloquent.creating: '.ShiftAssignment::class, function (ShiftAssignment $shift) use ($owner) {
+            if ($shift->employee_id === $owner->id) {
+                $this->assertDatabaseCount('shift_assignments', 3);
+
+                return false;
+            }
+        });
+
+        $this->assertSwapRejected($first, $replacement, 'A permuta não foi concluída', $second);
+    }
+
+    public function test_swap_reloads_stale_instances_and_prevents_a_second_transfer(): void
+    {
+        $owner = $this->createEmployee('Titular original', $this->sectorA);
+        $replacement = $this->createEmployee('Primeiro substituto', $this->sectorA);
+        $other = $this->createEmployee('Segundo substituto', $this->sectorA);
+        $shift = $this->plannedShift($owner, app(ConfigureWorkScheduleAction::class)->createShift12h([]), '2026-10-05');
+        $stale = $shift->fresh();
+        $assigned = app(SwapShiftsAction::class)->execute($shift, $replacement, 'Primeira permuta', $this->adminUser);
+
+        $this->assertSwapRejected($stale, $other, 'Somente plantões ativos');
+        $this->assertSame($replacement->id, $shift->refresh()->swapped_with_employee_id);
+        $this->assertSame($assigned->id, $replacement->shiftAssignments()->sole()->id);
+        $this->assertSame(0, $other->shiftAssignments()->count());
+    }
+
+    public function test_swap_respects_72_hours_across_months_and_restores_the_type_from_a_legacy_schedule(): void
+    {
+        LaborRuleProfile::createMunicipalStatutoryProfile('Plantões', 'plantoes', 'Fundamento fictício');
+        $owner = $this->createEmployee('Titular municipal', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Substituto municipal', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift24h([]);
+        $legacy = $this->plannedShift($replacement, $schedule, '2026-10-30');
+        $legacy->update(['origin' => ShiftOrigin::Swap, 'shift_type' => ShiftType::Swapped]);
+        $early = $this->plannedShift($owner, $schedule, '2026-11-02');
+        $early->update(['origin' => ShiftOrigin::Swap, 'shift_type' => ShiftType::Swapped]);
+
+        $this->assertSwapRejected($early, $replacement, '72h exigidas');
+        $eligible = $this->plannedShift($owner, $schedule, '2026-11-03');
+        $eligible->update(['origin' => ShiftOrigin::Swap, 'shift_type' => ShiftType::Swapped]);
+        $assigned = app(SwapShiftsAction::class)->execute($eligible, $replacement, 'Após descanso completo', $this->adminUser);
+
+        $this->assertSame(ShiftType::Shift24x72, $assigned->shift_type);
+        $this->assertSame(ShiftType::Swapped, $legacy->refresh()->shift_type);
+        $this->assertSame(72.0, $legacy->end_at_utc->diffInHours($assigned->start_at_utc));
+    }
+
+    public function test_swap_denies_a_stale_replacement_after_a_sector_transfer(): void
+    {
+        $owner = $this->createEmployee('Titular da equipe', $this->sectorA);
+        $replacement = $this->createEmployee('Servidor transferido', $this->sectorA);
+        $shift = $this->plannedShift($owner, app(ConfigureWorkScheduleAction::class)->createShift12h([]), '2026-10-06');
+        $replacement->fresh()->update(['sector_id' => $this->sectorB->id]);
+
+        try {
+            app(SwapShiftsAction::class)->execute($shift, $replacement, 'Mudança de setor', $this->managerA);
+            $this->fail('O gestor não pode atribuir plantão fora do setor atual.');
+        } catch (AuthorizationException $e) {
+            $this->assertSame('Acesso não autorizado.', $e->getMessage());
+        }
+
+        $this->assertSame(ShiftStatus::Scheduled, $shift->refresh()->status);
+        $this->assertDatabaseCount('shift_assignments', 1);
+    }
+
+    public function test_reciprocal_swap_rejects_an_unrelated_or_cancelled_return_shift(): void
+    {
+        $owner = $this->createEmployee('Origem', $this->sectorA);
+        $replacement = $this->createEmployee('Destino', $this->sectorA);
+        $other = $this->createEmployee('Outro servidor', $this->sectorA);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $first = $this->plannedShift($owner, $schedule, '2026-10-05');
+        $return = $this->plannedShift($replacement, $schedule, '2026-10-07');
+
+        $this->assertSwapRejected($first, $other, 'não pertence', $return);
+        $return->fresh()->update(['status' => ShiftStatus::Cancelled]);
+        $this->assertSwapRejected($first, $replacement, 'Somente plantões ativos', $return);
+    }
+
+    private function assertSwapRejected(ShiftAssignment $source, Employee $replacement, string $message, ?ShiftAssignment $returnShift = null): void
+    {
+        $before = ShiftAssignment::orderBy('id')->get()->toArray();
+
+        try {
+            app(SwapShiftsAction::class)->execute($source, $replacement, 'Permuta de teste', $this->adminUser, $returnShift);
+            $this->fail('A permuta deveria ter sido recusada.');
+        } catch (ValidationException $exception) {
+            $this->assertStringContainsString($message, $exception->getMessage());
+        }
+
+        $this->assertSame($before, ShiftAssignment::orderBy('id')->get()->toArray());
     }
 }

@@ -419,7 +419,7 @@ class CyclicShiftsAndPlanningTest extends TestCase
 
         // Novo plantão criado para a substituta
         $this->assertEquals($substituto->id, $newShift->employee_id);
-        $this->assertEquals(ShiftType::Swapped, $newShift->shift_type);
+        $this->assertSame(ShiftType::Shift12x36, $newShift->shift_type);
         $this->assertEquals(ShiftOrigin::Swap, $newShift->origin);
         $this->assertEquals($this->employee->id, $newShift->swapped_with_employee_id);
     }

@@ -124,6 +124,20 @@ class ShiftAssignment extends Model
         return ! $this->is_day_off;
     }
 
+    public function effectiveShiftType(): ShiftType
+    {
+        if ($this->shift_type !== ShiftType::Swapped) {
+            return $this->shift_type;
+        }
+
+        // Permutas antigas guardavam a origem no lugar do tipo da jornada.
+        return match ($this->workSchedule?->modality) {
+            WorkScheduleModality::TwentyFourBySeventyTwo => ShiftType::Shift24x72,
+            WorkScheduleModality::TwelveByThirtySix, WorkScheduleModality::FlexibleTwelveByThirtySix => ShiftType::Shift12x36,
+            default => ShiftType::Swapped,
+        };
+    }
+
     public function isOvernight24x72(): bool
     {
         return $this->isWorkShift()
