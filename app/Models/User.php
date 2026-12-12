@@ -94,4 +94,19 @@ class User extends Authenticatable
     {
         return $this->hasOne(Employee::class);
     }
+
+    public function clinicalAccessGrants(): HasMany
+    {
+        return $this->hasMany(ClinicalAccessGrant::class, 'user_id');
+    }
+
+    public function activeClinicalAccessGrants(): HasMany
+    {
+        return $this->hasMany(ClinicalAccessGrant::class, 'user_id')
+            ->whereNull('revoked_at')
+            ->where(function ($q): void {
+                $q->whereNull('expires_at')
+                    ->orWhere('expires_at', '>', now());
+            });
+    }
 }

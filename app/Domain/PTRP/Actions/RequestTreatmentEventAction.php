@@ -10,6 +10,7 @@ use App\Models\TreatmentEvent;
 use App\Models\User;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 
 class RequestTreatmentEventAction
 {
@@ -87,6 +88,19 @@ class RequestTreatmentEventAction
             }
         }
 
+        $attachmentDisk = null;
+        $attachmentSha256 = null;
+        if ($attachmentPath !== null && trim($attachmentPath) !== '') {
+            $attachmentDisk = (string) config('privacy.private_attachment_disk', 'local');
+            $privateDisk = Storage::disk($attachmentDisk);
+            if ($privateDisk->exists($attachmentPath)) {
+                $contents = $privateDisk->get($attachmentPath);
+                if ($contents !== null) {
+                    $attachmentSha256 = hash('sha256', $contents);
+                }
+            }
+        }
+
         $event = TreatmentEvent::create([
             'employee_id' => $employee->id,
             'employment_id' => $employee->id,
@@ -100,6 +114,8 @@ class RequestTreatmentEventAction
             'reason_code' => $reasonCode,
             'reason_text' => trim($reasonText),
             'attachment_path' => $attachmentPath,
+            'attachment_disk' => $attachmentDisk,
+            'attachment_sha256' => $attachmentSha256,
             'requested_by' => $requestedBy->id,
         ]);
 

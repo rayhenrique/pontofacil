@@ -2,15 +2,18 @@
 
 use Livewire\Component;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use App\Models\TreatmentEvent;
 use App\Models\Employee;
 use App\Models\Sector;
+use App\Models\User;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Domain\PTRP\Actions\ApproveTreatmentEventAction;
 use App\Domain\PTRP\Actions\RejectTreatmentEventAction;
 use App\Domain\PTRP\Actions\CancelTreatmentEventAction;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use Illuminate\Support\Facades\Auth;
 
 new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] class extends Component
@@ -22,14 +25,22 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
 
     // Modal Rejeição
     public $showRejectModal = false;
+    #[Locked]
     public $rejectEventId = '';
     public $rejectionReason = '';
 
     // Modal Cancelamento / Reversão
     public $showCancelModal = false;
+    #[Locked]
     public $cancelEventId = '';
-    public ?TreatmentEvent $cancelEvent = null;
+    #[Locked]
+    public ?array $cancelEventData = null;
     public $cancellationReason = '';
+
+    public function boot(): void
+    {
+        $this->authorize('manageTreatments', User::class);
+    }
 
     public function clearFilters(): void
     {
@@ -41,12 +52,17 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
 
     public function approve(string $id)
     {
-        $event = TreatmentEvent::findOrFail($id);
+        $event = TreatmentEvent::with('employee.sector')->findOrFail($id);
+        $actor = Auth::user();
+
+        if (! app(TreatmentPrivacyService::class)->canAccessTreatment($actor, $event)) {
+            abort(403, 'Acesso não autorizado para aprovar solicitação fora do seu escopo.');
+        }
 
         try {
             app(ApproveTreatmentEventAction::class)->execute(
                 event: $event,
-                approvedBy: Auth::user(),
+                approvedBy: $actor,
             );
 
             $this->dispatch('app-modal-alert', [
@@ -67,6 +83,13 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
 
     public function openRejectModal(string $id)
     {
+        $event = TreatmentEvent::with('employee.sector')->findOrFail($id);
+        $actor = Auth::user();
+
+        if (! app(TreatmentPrivacyService::class)->canAccessTreatment($actor, $event)) {
+            abort(403, 'Acesso não autorizado para recusar solicitação fora do seu escopo.');
+        }
+
         $this->rejectEventId = $id;
         $this->rejectionReason = '';
         $this->showRejectModal = true;
@@ -78,12 +101,17 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
             'rejectionReason' => 'required|string|min:5|max:500',
         ]);
 
-        $event = TreatmentEvent::findOrFail($this->rejectEventId);
+        $event = TreatmentEvent::with('employee.sector')->findOrFail($this->rejectEventId);
+        $actor = Auth::user();
+
+        if (! app(TreatmentPrivacyService::class)->canAccessTreatment($actor, $event)) {
+            abort(403, 'Acesso não autorizado para recusar solicitação fora do seu escopo.');
+        }
 
         try {
             app(RejectTreatmentEventAction::class)->execute(
                 event: $event,
-                rejectedBy: Auth::user(),
+                rejectedBy: $actor,
                 rejectionReason: $this->rejectionReason,
             );
 
@@ -107,8 +135,23 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
     public function openCancelModal(string $id)
     {
         $event = TreatmentEvent::with(['employee.user', 'employee.sector'])->findOrFail($id);
+        $actor = Auth::user();
+        $privacy = app(TreatmentPrivacyService::class);
+
+        if (! $privacy->canAccessTreatment($actor, $event)) {
+            abort(403, 'Acesso não autorizado para cancelar ou reverter solicitação fora do seu escopo.');
+        }
+
         $this->cancelEventId = $id;
-        $this->cancelEvent = $event;
+        $this->cancelEventData = [
+            'is_approved' => $event->status === TreatmentEventStatus::Approved,
+            'employee_name' => $event->employee?->user?->name ?? 'Não identificado',
+            'sector_name' => $event->employee?->sector?->name ?? 'Setor Padrão',
+            'effective_at' => $event->effective_at->format('d/m/Y H:i'),
+            'type_label' => $event->type->label(),
+            'reason_text' => $privacy->visibleReasonText($actor, $event),
+            'status_label' => $event->status->label(),
+        ];
         $this->cancellationReason = '';
         $this->showCancelModal = true;
     }
@@ -119,18 +162,24 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
             'cancellationReason' => 'required|string|min:5|max:500',
         ]);
 
-        $event = TreatmentEvent::findOrFail($this->cancelEventId);
+        $event = TreatmentEvent::with('employee.sector')->findOrFail($this->cancelEventId);
+        $actor = Auth::user();
+
+        if (! app(TreatmentPrivacyService::class)->canAccessTreatment($actor, $event)) {
+            abort(403, 'Acesso não autorizado para cancelar ou reverter solicitação fora do seu escopo.');
+        }
+
         $isApproved = ($event->status === TreatmentEventStatus::Approved);
 
         try {
             app(CancelTreatmentEventAction::class)->execute(
                 event: $event,
-                actor: Auth::user(),
+                actor: $actor,
                 reason: $this->cancellationReason,
             );
 
             $this->showCancelModal = false;
-            $this->cancelEvent = null;
+            $this->cancelEventData = null;
             $this->cancelEventId = '';
 
             $title = $isApproved ? 'Justificativa Revertida!' : 'Solicitação Cancelada!';
@@ -231,6 +280,7 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
         }
         $pendingCount = $pendingCountQuery->count();
 
+        $privacy = app(TreatmentPrivacyService::class);
         $hasActiveFilters = ($this->statusFilter !== 'pending' || $this->typeFilter !== 'all' || $this->sectorId !== '' || $this->employeeId !== '');
 
         return [
@@ -241,6 +291,7 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
             'events' => $events,
             'pendingCount' => $pendingCount,
             'hasActiveFilters' => $hasActiveFilters,
+            'privacy' => $privacy,
         ];
     }
 };
@@ -383,8 +434,11 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
                 <tbody class="divide-y divide-gray-100">
                     @forelse($events as $e)
                         @php
+                            $currentUser = Auth::user();
                             $isMySelfRequest = ($e->requested_by === Auth::id()) || ($e->employee && $e->employee->user_id === Auth::id());
                             $requesterIsManager = $e->requester && $e->requester->isManager();
+                            $visibleReason = $privacy->visibleReasonText($currentUser, $e);
+                            $canDownloadAttachment = $privacy->canDownloadAttachment($currentUser, $e);
                         @endphp
                         <tr class="hover:bg-gray-50/50 transition">
                             <!-- Solicitação / Data -->
@@ -406,7 +460,7 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
                                     {{ $e->employee?->user?->name ?? 'Colaborador #' . $e->employee_id }}
                                 </div>
                                 <div class="text-[10px] text-gray-500 font-mono">
-                                    CPF: {{ $e->employee?->cpf ?? 'S/N' }}
+                                    CPF: {{ $privacy->maskCpf($e->employee?->cpf, 'S/N') }}
                                 </div>
                                 @if($e->employee?->sector)
                                     <span class="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-gray-100 text-gray-700">
@@ -432,14 +486,21 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
 
                             <!-- Justificativa & Anexo de Atestado -->
                             <td class="px-4 py-3 text-gray-700 max-w-xs">
-                                <p class="line-clamp-2" title="{{ $e->reason_text }}">{{ $e->reason_text }}</p>
-                                
+                                <p class="line-clamp-2" title="{{ $visibleReason }}">{{ $visibleReason }}</p>
+
                                 @if($e->attachment_path)
                                     <div class="mt-1.5">
-                                        <a href="{{ route('treatment.attachment', $e->id) }}" target="_blank" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition shadow-2xs" title="Visualizar documento anexo / atestado médico">
-                                            <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" /></svg>
-                                            Ver Atestado / Comprovante
-                                        </a>
+                                        @if($canDownloadAttachment)
+                                            <a href="{{ route('treatment.attachment', $e->id) }}" target="_blank" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition shadow-2xs" title="Visualizar documento anexo / atestado médico">
+                                                <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" /></svg>
+                                                Ver Comprovante
+                                            </a>
+                                        @else
+                                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200" title="Documento clínico protegido por sigilo (LGPD Art. 5º, II e Art. 11)">
+                                                <svg class="w-3.5 h-3.5 text-slate-500" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z" /></svg>
+                                                Anexo clínico sob sigilo (LGPD)
+                                            </span>
+                                        @endif
                                     </div>
                                 @endif
 
@@ -595,9 +656,9 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
     @endif
 
     <!-- Modal de Cancelamento / Reversão Contextual -->
-    @if($showCancelModal && $cancelEvent)
+    @if($showCancelModal && $cancelEventData)
         @php
-            $isApprovedToRevoke = ($cancelEvent->status === TreatmentEventStatus::Approved);
+            $isApprovedToRevoke = ! empty($cancelEventData['is_approved']);
         @endphp
         <div class="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
@@ -612,24 +673,24 @@ new #[Layout('layouts.app')] #[Title('Solicitações de Tratamento de Ponto')] c
                 <div class="bg-gray-50 rounded-xl p-3.5 space-y-2 border border-gray-100 text-xs text-gray-700">
                     <div class="flex items-center justify-between">
                         <span class="text-gray-500 font-medium">Funcionário:</span>
-                        <span class="font-bold text-gray-900">{{ $cancelEvent->employee?->user?->name ?? 'Não identificado' }} ({{ $cancelEvent->employee?->sector?->name ?? 'Setor Padrão' }})</span>
+                        <span class="font-bold text-gray-900">{{ $cancelEventData['employee_name'] }} ({{ $cancelEventData['sector_name'] }})</span>
                     </div>
                     <div class="flex items-center justify-between">
                         <span class="text-gray-500 font-medium">Data da ausência:</span>
-                        <span class="font-bold text-gray-900">{{ $cancelEvent->effective_at->format('d/m/Y H:i') }}</span>
+                        <span class="font-bold text-gray-900">{{ $cancelEventData['effective_at'] }}</span>
                     </div>
                     <div class="flex items-center justify-between">
                         <span class="text-gray-500 font-medium">Tipo da justificativa:</span>
-                        <span class="font-semibold text-gray-800">{{ $cancelEvent->type->label() }}</span>
+                        <span class="font-semibold text-gray-800">{{ $cancelEventData['type_label'] }}</span>
                     </div>
                     <div class="flex items-start justify-between gap-2">
                         <span class="text-gray-500 font-medium whitespace-nowrap">Motivo registrado:</span>
-                        <span class="text-gray-800 text-right">{{ $cancelEvent->reason_text }}</span>
+                        <span class="text-gray-800 text-right">{{ $cancelEventData['reason_text'] }}</span>
                     </div>
                     <div class="flex items-center justify-between pt-1 border-t border-gray-200/60">
                         <span class="text-gray-500 font-medium">Situação atual:</span>
                         <span class="px-2 py-0.5 rounded text-[11px] font-bold {{ $isApprovedToRevoke ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200' }}">
-                            {{ $cancelEvent->status->label() }}
+                            {{ $cancelEventData['status_label'] }}
                         </span>
                     </div>
                 </div>

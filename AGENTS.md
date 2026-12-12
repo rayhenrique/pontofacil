@@ -2,6 +2,7 @@
 
 ## Escopo e arquitetura
 
+- **Diretriz estratégica (fase atual):** O PontoFácil prioriza atualmente o controle de frequência da administração pública municipal, incluindo servidores administrativos e profissionais de saúde. A evolução, certificação, homologação e implantação de AEJ, ICP-Brasil e conformidade fiscal REP-P/PTRP ficam reservadas para fase futura. Preserve as implementações fiscais existentes e sua integridade, sem expandi-las nesta fase. Priorize simplicidade operacional, regimes funcionais municipais, jornadas, escalas, ocorrências, apuração, relatórios, segurança e LGPD. Não presuma dispensa de obrigações legais pelo simples fato de o contratante ser um município.
 - Investigue somente os arquivos relevantes à tarefa. Confira arquivos vizinhos para seguir estrutura, nomes e padrões existentes.
 - Se `.ai/rules` existir, antes de planejar ou editar, leia `.ai/rules/index.md` e todas as regras aplicáveis aos caminhos em escopo. Busque também por termos da tarefa com `rg -in '<termo>' .ai/rules`.
 - Preserve a stack do projeto: PHP 8.5, Laravel 13, Eloquent, Livewire 4, Blade, Alpine.js, Tailwind CSS 4 e Vite 8.

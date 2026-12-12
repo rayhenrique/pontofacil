@@ -2,9 +2,11 @@
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Domain\PTRP\Traits\HandlesPointAdjustment;
 use App\Models\Employee;
 use App\Models\TreatmentEvent;
+use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Livewire\Attributes\Layout;
@@ -18,6 +20,11 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
     public string $selectedEmployeeId = '';
     public string $selectedDate = '';
     public string $search = '';
+
+    public function boot(): void
+    {
+        $this->authorize('manageTimeEntries', User::class);
+    }
 
     public function mount(): void
     {
@@ -78,7 +85,7 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
         $employees = $query->orderBy('id', 'asc')->paginate(15);
 
         // Tratamentos recentes auditados
-        $recentTreatments = TreatmentEvent::with(['employee.user', 'requester', 'approver'])
+        $recentTreatments = TreatmentEvent::with(['employee.user', 'employee.sector', 'requester', 'approver'])
             ->where(function ($q) use ($actor) {
                 if ($actor->isManager()) {
                     $managedIds = app(SectorScopeService::class)->managedSectorIds($actor);
@@ -94,6 +101,7 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
         return [
             'employees' => $employees,
             'recentTreatments' => $recentTreatments,
+            'privacy' => app(TreatmentPrivacyService::class),
         ];
     }
 };
@@ -193,7 +201,7 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
                             <td class="py-3 px-4">
                                 <div class="font-bold text-gray-900">{{ $emp->user?->name ?? "Colaborador #{$emp->id}" }}</div>
                                 <div class="text-[11px] text-gray-500 font-mono">
-                                    CPF: {{ substr($emp->cpf, 0, 3) }}.***.***-{{ substr($emp->cpf, -2) }} • Matr.: {{ $emp->registration_number ?: 'N/A' }}
+                                    CPF: {{ $privacy->maskCpf($emp->cpf, 'S/N') }} • Matr.: {{ $emp->registration_number ?: 'N/A' }}
                                 </div>
                             </td>
                             <td class="py-3 px-4 text-gray-700">
@@ -244,7 +252,7 @@ new #[Layout('layouts.app')] #[Title('Ajuste e Correção de Ponto (PTRP)')] cla
                             <span class="font-bold text-gray-900">{{ $tr->employee?->user?->name ?? 'Colaborador' }}</span>
                             <span class="text-gray-400">·</span>
                             <span class="text-gray-600">{{ $tr->type->label() }} em {{ $tr->effective_at?->format('d/m/Y') }}</span>
-                            <p class="text-[11px] text-gray-500 mt-0.5">Motivo: {{ $tr->reason_text }}</p>
+                            <p class="text-[11px] text-gray-500 mt-0.5">Motivo: {{ $privacy->visibleReasonText(Auth::user(), $tr) }}</p>
                         </div>
                         <div class="flex items-center gap-2">
                             @php

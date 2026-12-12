@@ -2,6 +2,7 @@
 
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Domain\PTRP\Services\TimesheetJourneyService;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Enums\UserRole;
 use App\Models\ClosedPeriod;
 use App\Models\Employee;
@@ -13,6 +14,7 @@ use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 use Livewire\WithFileUploads;
@@ -41,12 +43,15 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
 
     // Modal de Detalhes da Decisão do Tratamento
     public bool $showTreatmentDetailsModal = false;
+    #[Locked]
     public ?array $viewingTreatment = null;
 
     // Modal de Cancelamento / Reversão Contextual no Espelho
     public bool $showTimesheetCancelModal = false;
     public string $timesheetCancelReason = '';
+    #[Locked]
     public ?string $timesheetCancelTreatmentId = null;
+    #[Locked]
     public ?array $timesheetCancelTreatmentData = null;
 
     public function mount(?int $userId = null, ?int $month = null, ?int $year = null): void
@@ -462,6 +467,11 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
         }
 
         $currentUser = Auth::user();
+        $privacy = app(TreatmentPrivacyService::class);
+        if (! $privacy->canAccessTreatment($currentUser, $treatment)) {
+            abort(403, 'Acesso não autorizado aos detalhes desta solicitação.');
+        }
+
         $isPending = ($treatment->status === \App\Domain\PTRP\Enums\TreatmentEventStatus::Pending);
         $isApproved = ($treatment->status === \App\Domain\PTRP\Enums\TreatmentEventStatus::Approved);
 
@@ -488,6 +498,8 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             }
         }
 
+        $canViewAttachment = $privacy->canDownloadAttachment($currentUser, $treatment);
+
         $this->viewingTreatment = [
             'id' => $treatment->id,
             'type_label' => $treatment->type->label(),
@@ -502,12 +514,13 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             'effective_date' => $treatment->effective_at->format('d/m/Y'),
             'effective_time' => $treatment->effective_at->format('H:i'),
             'reason_code' => $treatment->reason_code,
-            'reason_text' => $treatment->reason_text,
+            'reason_text' => $privacy->visibleReasonText($currentUser, $treatment),
             'rejection_reason' => $treatment->rejection_reason,
             'decided_at' => $treatment->decided_at ? $treatment->decided_at->format('d/m/Y H:i') : null,
             'decided_by' => $treatment->approver?->name ?? $treatment->rejecter?->name,
             'requested_by' => $treatment->requester?->name,
             'has_attachment' => ! empty($treatment->attachment_path),
+            'can_view_attachment' => $canViewAttachment,
             'cancelled_by' => $treatment->canceller?->name,
             'cancelled_at' => $treatment->cancelled_at ? $treatment->cancelled_at->format('d/m/Y H:i') : null,
             'cancellation_reason' => $treatment->cancellation_reason,
@@ -520,9 +533,17 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
 
     public function openCancelModalFromTimesheet(string $treatmentId): void
     {
+        $this->validateAuthorizedUserId((int) $this->userId);
+
         $treatment = TreatmentEvent::with(['employee.user', 'employee.sector'])->find($treatmentId);
         if (! $treatment) {
             return;
+        }
+
+        $currentUser = Auth::user();
+        $privacy = app(TreatmentPrivacyService::class);
+        if (! $privacy->canAccessTreatment($currentUser, $treatment)) {
+            abort(403, 'Acesso não autorizado para cancelar ou reverter esta solicitação.');
         }
 
         $this->timesheetCancelTreatmentId = $treatment->id;
@@ -533,7 +554,7 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             'employee_name' => $treatment->employee?->user?->name ?? 'Colaborador',
             'effective_date' => $treatment->effective_at->format('d/m/Y H:i'),
             'type_label' => $treatment->type->label(),
-            'reason_text' => $treatment->reason_text,
+            'reason_text' => $privacy->visibleReasonText($currentUser, $treatment),
             'status_label' => $treatment->status->label(),
         ];
         $this->showTreatmentDetailsModal = false;
@@ -542,6 +563,8 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
 
     public function confirmCancelFromTimesheet(): void
     {
+        $this->validateAuthorizedUserId((int) $this->userId);
+
         $this->validate([
             'timesheetCancelReason' => 'required|string|min:5|max:500',
         ]);
@@ -550,13 +573,18 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             return;
         }
 
-        $treatment = TreatmentEvent::findOrFail($this->timesheetCancelTreatmentId);
+        $treatment = TreatmentEvent::with('employee.sector')->findOrFail($this->timesheetCancelTreatmentId);
+        $currentUser = Auth::user();
+        if (! app(TreatmentPrivacyService::class)->canAccessTreatment($currentUser, $treatment)) {
+            abort(403, 'Acesso não autorizado para cancelar ou reverter esta solicitação.');
+        }
+
         $isApproved = ($treatment->status === \App\Domain\PTRP\Enums\TreatmentEventStatus::Approved);
 
         try {
             app(\App\Domain\PTRP\Actions\CancelTreatmentEventAction::class)->execute(
                 event: $treatment,
-                actor: Auth::user(),
+                actor: $currentUser,
                 reason: $this->timesheetCancelReason,
             );
 
@@ -653,6 +681,35 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
             year: (int) $this->year,
             month: (int) $this->month
         );
+
+        // Sanitização LGPD das notas diárias para visualizadores sem acesso clínico (sem alterar motor ou snapshots)
+        $privacy = app(TreatmentPrivacyService::class);
+        if (! empty($ptrpData['daysCalculated']) && is_array($ptrpData['daysCalculated'])) {
+            $snapshotTreatmentIds = [];
+            foreach ($ptrpData['daysCalculated'] as $dayData) {
+                foreach ($dayData['treatments'] ?? [] as $tr) {
+                    if (! $tr instanceof TreatmentEvent && is_object($tr) && ! empty($tr->id)) {
+                        $snapshotTreatmentIds[] = (string) $tr->id;
+                    }
+                }
+            }
+
+            $indexedSnapshotEvents = $snapshotTreatmentIds !== []
+                ? TreatmentEvent::with('employee.sector')->whereIn('id', array_unique($snapshotTreatmentIds))->get()->keyBy('id')
+                : null;
+
+            foreach ($ptrpData['daysCalculated'] as $dateKey => $dayData) {
+                if (! empty($dayData['notes']) && is_array($dayData['notes'])) {
+                    $ptrpData['daysCalculated'][$dateKey]['notes'] = $privacy->sanitizeDayNotes(
+                        actor: $currentUser,
+                        notes: $dayData['notes'],
+                        dayTreatments: $dayData['treatments'] ?? [],
+                        indexedEvents: $indexedSnapshotEvents,
+                        targetEmployeeUserId: (int) $targetUser->id,
+                    );
+                }
+            }
+        }
 
         return array_merge($ptrpData, [
             'canSelectUser' => $canSelectUser,
@@ -1748,6 +1805,19 @@ new #[Layout('layouts.app')] #[Title('Espelho de Ponto')] class extends Componen
                         <p class="text-gray-800 bg-gray-50 p-2.5 rounded-xl border border-gray-200 mt-1 leading-relaxed">
                             {{ $viewingTreatment['reason_text'] }}
                         </p>
+                        @if(!empty($viewingTreatment['has_attachment']))
+                            <div class="mt-2">
+                                @if(!empty($viewingTreatment['can_view_attachment']))
+                                    <a href="{{ route('treatment.attachment', $viewingTreatment['id']) }}" target="_blank" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition">
+                                        Ver Comprovante Anexado
+                                    </a>
+                                @else
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                                        Anexo clínico sob sigilo (LGPD)
+                                    </span>
+                                @endif
+                            </div>
+                        @endif
                     </div>
 
                     @if($viewingTreatment['status'] === 'rejected')

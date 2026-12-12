@@ -1078,7 +1078,7 @@ new #[Layout('layouts.app')] #[Title('Política de Jornada e Compensação')] cl
                                             <select id="employeeId" wire:model.live="employee_id" class="w-full border border-gray-300 rounded-xl px-3 py-2 text-xs bg-white focus:ring-2 focus:ring-indigo-500 min-h-[44px]">
                                                 <option value="">Selecione o colaborador...</option>
                                                 @foreach($employees as $emp)
-                                                    <option value="{{ $emp->id }}">{{ $emp->user?->name ?? 'Colab '.$emp->id }} (CPF: {{ $emp->cpf }})</option>
+                                                    <option value="{{ $emp->id }}">{{ $emp->user?->name ?? 'Colab '.$emp->id }} (CPF: {{ $emp->masked_cpf }})</option>
                                                 @endforeach
                                             </select>
                                             @error('employee_id') <span class="text-rose-600 font-semibold text-xs mt-1 block">{{ $message }}</span> @enderror

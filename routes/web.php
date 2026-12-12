@@ -1,16 +1,22 @@
 <?php
 
 use App\Domain\Company\Services\CurrentCompany;
-use App\Domain\Company\Services\SectorScopeService;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Http\Controllers\FiscalizacaoController;
 use App\Http\Controllers\MonthlyAttendanceReportController;
 use App\Http\Controllers\ReceiptController;
 use App\Http\Controllers\SectorQrCodeController;
 use App\Models\TreatmentEvent;
+use App\Models\User;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
+
+// Bloqueio em profundidade contra acesso direto a anexos clínicos via URL pública (LGPD Art. 46)
+Route::any('/storage/treatment_attachments/{path?}', fn () => abort(403))
+    ->where('path', '.*');
 
 // Página Inicial (Landing Page)
 Route::get('/', function () {
@@ -70,47 +76,41 @@ Route::middleware('auth')->group(function () {
         Route::livewire('/treatment-requests', 'admin.treatment-requests')->name('treatment-requests');
     });
 
-    // Visualização Segura de Atestados / Comprovantes de Tratamento (Admin, Auditor, Gestor do Setor ou Próprio Colaborador)
+    // Visualização Segura de Atestados / Comprovantes de Tratamento (LGPD: exclusivamente armazenamento privado, sem fallback público)
     Route::get('/treatment-attachment/{id}', function (string $id) {
         $event = TreatmentEvent::with('employee.sector')->findOrFail($id);
         $user = Auth::user();
+        $privacy = app(TreatmentPrivacyService::class);
 
-        $canView = false;
-        if ($user->isAdmin() || $user->isAuditor()) {
-            $canView = true;
-        } elseif ($user->isManager()) {
-            $empSectorId = $event->employee?->sector_id ? (int) $event->employee->sector_id : null;
-            if ($empSectorId && app(SectorScopeService::class)->canManageSector($user, $empSectorId)) {
-                $canView = true;
-            }
-        } elseif ($event->requested_by === $user->id || ($event->employee && $event->employee->user_id === $user->id)) {
-            $canView = true;
+        if (! $privacy->isSafeAttachmentPath($event->attachment_path)) {
+            $privacy->auditAttachmentAccess($user, $event, false, 'invalid_path');
+            abort(403, 'Acesso não autorizado ao documento anexado.');
         }
 
-        if (! $canView || ! $event->attachment_path) {
-            abort(403, 'Acesso não autorizado ao comprovante/atestado médico.');
+        $auth = $privacy->resolveAttachmentAuthorization($user, $event);
+        if (! $auth['allowed'] || ! Gate::forUser($user)->allows('downloadTreatmentAttachment', [User::class, $event])) {
+            $privacy->auditAttachmentAccess($user, $event, false, 'denied', 'denied', null);
+            abort(403, 'Acesso não autorizado ao documento anexado.');
         }
 
         $headers = [
             'Cache-Control' => 'no-store, no-cache, must-revalidate, private, max-age=0',
             'Pragma' => 'no-cache',
             'X-Content-Type-Options' => 'nosniff',
+            'Content-Disposition' => 'inline',
         ];
 
-        // Armazenamento privado (local) para novos documentos; fallback para public para registros legados
+        $privateDiskName = (string) config('privacy.private_attachment_disk', 'local');
         /** @var FilesystemAdapter $localDisk */
-        $localDisk = Storage::disk('local');
+        $localDisk = Storage::disk($privateDiskName);
         if ($localDisk->exists($event->attachment_path)) {
+            $privacy->auditAttachmentAccess($user, $event, true, 'served_private', $auth['basis'], $auth['grant_id']);
+
             return $localDisk->response($event->attachment_path, headers: $headers);
         }
 
-        /** @var FilesystemAdapter $publicDisk */
-        $publicDisk = Storage::disk('public');
-        if ($publicDisk->exists($event->attachment_path)) {
-            return $publicDisk->response($event->attachment_path, headers: $headers);
-        }
-
-        abort(404, 'Comprovante/atestado médico não encontrado no armazenamento.');
+        $privacy->auditAttachmentAccess($user, $event, false, 'missing_in_private_storage', $auth['basis'], $auth['grant_id']);
+        abort(404, 'Documento anexado indisponível no armazenamento privado.');
     })->name('treatment.attachment');
 
     // Admin Exclusive Routes (RH Total)

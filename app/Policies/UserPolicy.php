@@ -3,11 +3,13 @@
 namespace App\Policies;
 
 use App\Domain\Company\Services\SectorScopeService;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Enums\UserRole;
 use App\Models\Employee;
 use App\Models\MonthlyAttendanceReportLog;
 use App\Models\Sector;
 use App\Models\ShiftAssignment;
+use App\Models\TreatmentEvent;
 use App\Models\User;
 
 class UserPolicy
@@ -17,6 +19,11 @@ class UserPolicy
     ) {}
 
     public function manageTimeEntries(User $user): bool
+    {
+        return $user->role === UserRole::Admin;
+    }
+
+    public function manageClinicalAccess(User $user): bool
     {
         return $user->role === UserRole::Admin;
     }
@@ -74,5 +81,20 @@ class UserPolicy
     public function accessReportLog(User $user, MonthlyAttendanceReportLog $log): bool
     {
         return $this->scopeService->canAccessReportLog($user, $log);
+    }
+
+    public function viewTreatment(User $user, TreatmentEvent $event): bool
+    {
+        return app(TreatmentPrivacyService::class)->canAccessTreatment($user, $event);
+    }
+
+    public function viewClinicalTreatmentData(User $user, TreatmentEvent $event): bool
+    {
+        return app(TreatmentPrivacyService::class)->canViewClinicalDetails($user, $event);
+    }
+
+    public function downloadTreatmentAttachment(User $user, TreatmentEvent $event): bool
+    {
+        return app(TreatmentPrivacyService::class)->canDownloadAttachment($user, $event);
     }
 }

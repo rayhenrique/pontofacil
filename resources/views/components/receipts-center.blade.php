@@ -517,7 +517,7 @@ new class extends Component
                                 <td class="py-3 px-4 whitespace-nowrap">
                                     <span class="font-semibold text-slate-900 block">{{ $ev->user->name }}</span>
                                     <span class="text-slate-400 text-[10px] block">
-                                        {{ $ev->employee?->sector?->name ?? 'Geral' }} · {{ $ev->employee?->cpf ?? 'Sem CPF' }}
+                                        {{ $ev->employee?->sector?->name ?? 'Geral' }} · {{ $ev->employee?->masked_cpf ?? 'Sem CPF' }}
                                     </span>
                                 </td>
                             @endif
@@ -595,7 +595,7 @@ new class extends Component
                         <div class="bg-slate-50 rounded-lg p-2 text-xs">
                             <span class="font-semibold text-slate-900 block">{{ $ev->user->name }}</span>
                             <span class="text-slate-400 text-[10px] block">
-                                {{ $ev->employee?->sector?->name ?? 'Geral' }} · {{ $ev->employee?->cpf ?? 'Sem CPF' }}
+                                {{ $ev->employee?->sector?->name ?? 'Geral' }} · {{ $ev->employee?->masked_cpf ?? 'Sem CPF' }}
                             </span>
                         </div>
                     @endif

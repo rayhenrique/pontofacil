@@ -6,6 +6,7 @@ use App\Domain\Compliance\Signing\CadesSignatureVerifierInterface;
 use App\Domain\Compliance\Signing\DevSigningService;
 use App\Domain\Compliance\Signing\PendingCadesSignatureVerifier;
 use App\Domain\Compliance\Signing\SigningServiceInterface;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\Company;
 use App\Models\Employee;
 use App\Models\Establishment;
@@ -33,6 +34,8 @@ class AppServiceProvider extends ServiceProvider
             CadesSignatureVerifierInterface::class,
             PendingCadesSignatureVerifier::class
         );
+
+        $this->app->scoped(TreatmentPrivacyService::class);
     }
 
     /**

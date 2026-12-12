@@ -566,7 +566,7 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
                             <td class="py-3 px-3.5">
                                 <div class="font-bold text-gray-900 dark:text-white">{{ $r['name'] }}</div>
                                 <div class="text-[10px] text-gray-500 dark:text-gray-400">
-                                    Matr.: {{ $r['registration_number'] }} • CPF: {{ $r['cpf'] }} • {{ $r['legal_regime'] }}
+                                    Matr.: {{ $r['registration_number'] }} • CPF: {{ app(\App\Domain\PTRP\Services\TreatmentPrivacyService::class)->maskCpf($r['cpf'] ?? null, 'S/N') }} • {{ $r['legal_regime'] }}
                                 </div>
                             </td>
 

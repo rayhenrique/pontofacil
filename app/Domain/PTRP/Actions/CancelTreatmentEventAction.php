@@ -4,6 +4,7 @@ namespace App\Domain\PTRP\Actions;
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\ClosedPeriod;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\TreatmentEvent;
@@ -145,7 +146,7 @@ class CancelTreatmentEventAction
                 'employee_id' => $lockedEvent->employee_id,
                 'cancelled_by' => $actor->id,
                 'status' => $targetStatus->value,
-                'reason' => $trimmedReason,
+                'is_clinical' => app(TreatmentPrivacyService::class)->isClinical($lockedEvent),
             ]);
 
             return $lockedEvent;

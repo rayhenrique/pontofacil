@@ -13,6 +13,7 @@ use App\Models\TimeEntry;
 use App\Models\TreatmentEvent;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Facades\Auth;
 
 class PointAdjustmentPreviewService
 {
@@ -217,10 +218,16 @@ class PointAdjustmentPreviewService
         }
 
         // Inserir tratamentos manuais existentes (aprovados e pendentes)
+        $privacy = app(TreatmentPrivacyService::class);
+        $viewer = Auth::user();
+
         foreach ($treatments->where('type', TreatmentEventType::ManualPunchAdded) as $tr) {
             $timeStr = $tr->effective_at ? $tr->effective_at->format('H:i') : '--:--';
             $dir = $tr->new_value_json['direction'] ?? 'in';
             $isApproved = ($tr->status === TreatmentEventStatus::Approved);
+            $safeReason = $viewer !== null
+                ? $privacy->visibleReasonText($viewer, $tr)
+                : ($privacy->isClinical($tr) ? $privacy->administrativeSummary($tr) : (string) $tr->reason_text);
 
             $items[] = [
                 'id' => (string) $tr->id,
@@ -231,8 +238,8 @@ class PointAdjustmentPreviewService
                 'original_direction' => $dir,
                 'type' => $isApproved ? 'approved_manual' : 'pending_manual',
                 'description' => $isApproved
-                    ? sprintf('Batida manual aprovada (%s)', $tr->reason_text)
-                    : sprintf('Batida manual pendente de análise (%s)', $tr->reason_text),
+                    ? sprintf('Batida manual aprovada (%s)', $safeReason)
+                    : sprintf('Batida manual pendente de análise (%s)', $safeReason),
                 'badge_class' => $isApproved
                     ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
                     : 'bg-amber-50 text-amber-800 border-amber-200',

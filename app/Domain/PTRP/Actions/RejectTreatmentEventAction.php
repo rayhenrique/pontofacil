@@ -4,6 +4,7 @@ namespace App\Domain\PTRP\Actions;
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Illuminate\Support\Facades\Log;
@@ -57,7 +58,8 @@ class RejectTreatmentEventAction
             'event_id' => $event->id,
             'employee_id' => $event->employee_id,
             'rejected_by' => $rejectedBy->id,
-            'rejection_reason' => $rejectionReason,
+            'status' => $event->status->value,
+            'is_clinical' => app(TreatmentPrivacyService::class)->isClinical($event),
         ]);
 
         return $event;

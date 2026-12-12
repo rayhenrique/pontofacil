@@ -164,6 +164,50 @@ chown -R kltecnologia-pontofacil:kltecnologia-pontofacil .
 chmod -R 775 storage bootstrap/cache
 ```
 
+## 9. Segurança de Dados Clínicos e Migração de Anexos Legados (LGPD)
+
+O symlink `public/storage` destina-se exclusivamente a ativos públicos (como o logotipo institucional em `storage/app/public/company`). **Anexos médicos e comprovantes de tratamento devem residir apenas no disco privado (`storage/app/private/treatment_attachments`)**.
+
+### 9.1 Bloqueio Obrigatório no Nginx (CloudPanel)
+
+No vhost do site no CloudPanel (aba **Vhost**), adicione a regra abaixo **antes** das diretivas de arquivos estáticos para bloquear qualquer tentativa de leitura direta via URL pública (complementando a regra equivalente já presente em `public/.htaccess`):
+
+```nginx
+location ^~ /storage/treatment_attachments {
+    deny all;
+    return 403;
+}
+```
+
+Teste e recarregue o Nginx (`nginx -t && systemctl reload nginx`).
+
+### 9.2 Migração Verificada de Anexos Legados
+
+Antes de remover acessos públicos em ambientes que possuíam anexos legados no disco `public`:
+
+1. Realize backup completo do banco de dados e da pasta `storage/app/` em local privado fora da raiz web.
+2. Coloque o sistema em manutenção (`php artisan down`) e aplique as migrations (`php artisan migrate --force`).
+3. Simule a migração sem gravar ou excluir arquivos:
+   ```bash
+   php artisan privacy:migrate-treatment-attachments --dry-run
+   ```
+4. Execute a migração verificada (copia para `storage/app/private`, valida tamanho e SHA-256, atualiza `treatment_events` e somente então remove a cópia em `public`; é idempotente e suporta retomada segura):
+   ```bash
+   php artisan privacy:migrate-treatment-attachments
+   ```
+5. Caso o resumo indique `Órfãos remanescentes no disco public > 0`, audite e remova manualmente após conferência para que nenhum documento clínico permaneça sob `storage/app/public/treatment_attachments`.
+6. Remova qualquer variável legada `CLINICAL_ACCESS_USER_IDS` do `.env` e registre concessões clínicas estritamente necessárias via `/admin/users` por administrador distinto (tabela auditada `clinical_access_grants`). Em instalações com **administrador único ativo**, utilize exclusivamente via SSH no servidor (com confirmação explícita, operador e justificativa auditada):
+   ```bash
+   php artisan privacy:grant-clinical-access --email=admin@entidade --scope=sector --sector=ID --days=7 --operator="operador-ssh" --reason="Justificativa institucional formal" --confirm-break-glass
+   ```
+7. Recrie caches e retome o serviço (`php artisan optimize:clear && php artisan config:cache && php artisan route:cache && php artisan view:cache && php artisan up`).
+
+### 9.3 Rollback Seguro (Sem Reexposição Pública)
+
+- **Nunca** mova ou copie arquivos de `storage/app/private/treatment_attachments` de volta para `storage/app/public/treatment_attachments`.
+- Mantenha permanentemente o bloco `location ^~ /storage/treatment_attachments` no Nginx e a regra em `public/.htaccess`.
+- Em rollback de código da aplicação, preserve as tabelas/colunas aditivas (`clinical_access_grants` e metadados de anexo em `treatment_events`) para não destruir a trilha de auditoria nem os hashes SHA-256 verificados.
+
 ---
 
 **Desenvolvido por KL Tecnologia.**

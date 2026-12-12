@@ -326,7 +326,7 @@ new #[Layout('layouts.app')] #[Title('Central de Fiscalização Trabalhista')] c
                                     {{ $snap->employee_snapshot['name'] ?? 'Colaborador' }}
                                     <span class="block text-[11px] font-normal text-gray-500">{{ $snap->employee_snapshot['job_title'] ?? '' }}</span>
                                 </td>
-                                <td class="px-4 py-3.5 font-mono text-gray-600">{{ $snap->employee_snapshot['cpf'] ?? '-' }}</td>
+                                <td class="px-4 py-3.5 font-mono text-gray-600">{{ app(\App\Domain\PTRP\Services\TreatmentPrivacyService::class)->maskCpf($snap->employee_snapshot['cpf'] ?? null, '-') }}</td>
                                 <td class="px-4 py-3.5 text-gray-600">{{ $snap->employee_snapshot['registration_number'] ?? '-' }}</td>
                                 <td class="px-4 py-3.5 text-gray-600">{{ $snap->schedule_snapshot['name'] ?? 'Padrão' }}</td>
                                 <td class="px-4 py-3.5">

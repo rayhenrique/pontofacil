@@ -5,6 +5,7 @@ use App\Domain\Company\Services\CurrentCompany;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Domain\PTRP\Services\TimesheetJourneyService;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Enums\LegalRegime;
 use App\Enums\ShiftType;
 use App\Enums\UserRole;
@@ -49,6 +50,24 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
 
     // Quadro complementar opcional de programação de escalas (referência do RH)
     public bool $showComplementarySchedule = false;
+
+    /** @var Collection<string, TreatmentEvent>|null */
+    private ?Collection $indexedSnapshotTreatments = null;
+
+    protected function resolveVisibleTreatmentReason(mixed $treatment): string
+    {
+        $viewer = Auth::user();
+        if (! $viewer) {
+            return 'Justificativa médica / documental (conteúdo restrito — LGPD)';
+        }
+
+        return app(TreatmentPrivacyService::class)->visibleTreatmentReason(
+            actor: $viewer,
+            treatment: $treatment,
+            indexedEvents: $this->indexedSnapshotTreatments,
+            targetEmployeeUserId: (int) $this->userId,
+        );
+    }
 
     // Cabeçalho Institucional Oficial
     public $headerState = '';
@@ -480,6 +499,10 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
 
         if ($isClosedPeriod) {
             $rawTreatments = $monthJourneyData['treatmentSnapshot'] ?? [];
+            $snapshotIds = collect($rawTreatments)->pluck('id')->filter()->values()->all();
+            $this->indexedSnapshotTreatments = $snapshotIds !== []
+                ? TreatmentEvent::with('employee.sector')->whereIn('id', $snapshotIds)->get()->keyBy('id')
+                : collect();
 
             return collect($rawTreatments)->map(function ($t): array {
                 $eff = isset($t['effective_at']) ? Carbon::parse($t['effective_at']) : null;
@@ -492,17 +515,19 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
                     $timeOrRef = 'Dia integral';
                 }
 
+                $visibleReason = $this->resolveVisibleTreatmentReason($t);
+
                 return [
                     'date' => $eff ? $eff->format('d/m/Y') : '--/--/----',
                     'type_label' => $typeLabel,
                     'time_or_ref' => $timeOrRef,
                     'status_label' => 'Aprovado (Snapshot)',
-                    'reason' => $t['reason_text'] ?? 'Conforme análise do RH',
+                    'reason' => $visibleReason !== '' ? $visibleReason : 'Conforme análise do RH',
                 ];
             });
         }
 
-        $treatments = TreatmentEvent::where(function ($q) use ($employee): void {
+        $treatments = TreatmentEvent::with('employee.sector')->where(function ($q) use ($employee): void {
             $q->where('employee_id', $employee->id)
                 ->orWhere('employment_id', $employee->id);
         })
@@ -519,7 +544,7 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
                 $timeOrRef = 'Dia integral';
             }
 
-            $reason = $t->reason_text ?? '';
+            $reason = $this->resolveVisibleTreatmentReason($t);
             if ($t->rejection_reason) {
                 $reason = $reason ? "{$reason} [Recusa: {$t->rejection_reason}]" : "Recusa: {$t->rejection_reason}";
             }
@@ -1039,11 +1064,12 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
                 $rejected = $dayTreatments->first(fn ($t) => ($t->status === TreatmentEventStatus::Rejected) || ($t->status?->value ?? '') === 'rejected');
 
                 if ($justified) {
+                    $safeJustifiedReason = $this->resolveVisibleTreatmentReason($justified);
                     $row['entr1'] = '--:--';
                     $row['saida1'] = '--:--';
                     $row['rubrica1'] = 'JUSTIFICADA';
                     $row['rubrica2'] = 'JUSTIFICADA';
-                    $row['observation'] = 'Ausência justificada' . ($justified->reason_text ? ": {$justified->reason_text}" : '');
+                    $row['observation'] = 'Ausência justificada' . ($safeJustifiedReason !== '' ? ": {$safeJustifiedReason}" : '');
                 } elseif ($disregardedEntries->isNotEmpty()) {
                     $row['entr1'] = '--:--';
                     $row['saida1'] = '--:--';
@@ -1204,8 +1230,9 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
             $pending = $dayTreatments->first(fn ($t) => ($t->status === TreatmentEventStatus::Pending) || ($t->status?->value ?? '') === 'pending');
 
             if ($justified) {
+                $safeJustifiedReason = $this->resolveVisibleTreatmentReason($justified);
                 $row['statusLabel'] = 'JUSTIFICADA';
-                $row['observation'] = 'Ausência justificada' . ($justified->reason_text ? ": {$justified->reason_text}" : '');
+                $row['observation'] = 'Ausência justificada' . ($safeJustifiedReason !== '' ? ": {$safeJustifiedReason}" : '');
             } elseif ($isHoliday) {
                 $row['statusLabel'] = 'FERIADO';
                 $row['observation'] = $holidayName ?? 'Feriado previsto';
@@ -1355,8 +1382,9 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
             $pending = $dayTreatments->first(fn ($t) => ($t->status === TreatmentEventStatus::Pending) || ($t->status?->value ?? '') === 'pending');
 
             if ($justified) {
+                $safeJustifiedReason = $this->resolveVisibleTreatmentReason($justified);
                 $row['statusLabel'] = 'JUSTIFICADA';
-                $row['observation'] = 'Ausência justificada' . ($justified->reason_text ? ": {$justified->reason_text}" : '');
+                $row['observation'] = 'Ausência justificada' . ($safeJustifiedReason !== '' ? ": {$safeJustifiedReason}" : '');
             } elseif ($pending) {
                 $row['observation'] = 'Ajuste aguardando análise';
             } elseif ($isHoliday) {
@@ -1692,7 +1720,8 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
 
                 $obs = $shift->shift_type?->label() ?? 'Plantão 12×36';
                 if ($justified) {
-                    $obs .= ' | Ausência justificada' . ($justified->reason_text ? ": {$justified->reason_text}" : '');
+                    $safeJustifiedReason = $this->resolveVisibleTreatmentReason($justified);
+                    $obs .= ' | Ausência justificada' . ($safeJustifiedReason !== '' ? ": {$safeJustifiedReason}" : '');
                 }
 
                 $hasManual = collect($unpaired)->contains(fn ($p) => ($p['source'] ?? '') === 'ptrp_manual');

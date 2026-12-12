@@ -4,6 +4,7 @@ namespace App\Domain\PTRP\Actions;
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\ClosedPeriod;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\TreatmentEvent;
@@ -74,7 +75,9 @@ class ApproveTreatmentEventAction
             'event_id' => $event->id,
             'employee_id' => $event->employee_id,
             'approved_by' => $approvedBy->id,
-            'note' => $note,
+            'status' => $event->status->value,
+            'is_clinical' => app(TreatmentPrivacyService::class)->isClinical($event),
+            'has_note' => $note !== null && trim($note) !== '',
         ]);
 
         return $event;

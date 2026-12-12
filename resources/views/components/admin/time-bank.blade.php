@@ -931,7 +931,7 @@ new #[Layout('layouts.app')] #[Title('Extrato e Gestão do Banco de Horas')] cla
                         <label class="block font-bold text-gray-700 uppercase mb-1">Colaborador</label>
                         <select wire:model="adjustEmployeeId" class="w-full min-h-[44px] px-3 py-2 border rounded-xl bg-white" required>
                             @foreach($employees as $emp)
-                                <option value="{{ $emp->id }}">{{ $emp->user->name }} (CPF: {{ $emp->cpf ?? 'S/N' }})</option>
+                                <option value="{{ $emp->id }}">{{ $emp->user->name }} (CPF: {{ $emp->masked_cpf }})</option>
                             @endforeach
                         </select>
                         @error('adjustEmployeeId') <span class="text-red-500">{{ $message }}</span> @enderror
