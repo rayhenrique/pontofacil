@@ -18,7 +18,7 @@ class ValidateShiftConflictsAction
      */
     public function execute(Employee $employee, ?Collection $shifts = null): array
     {
-        $shiftsList = $shifts ?? ShiftAssignment::where('employee_id', $employee->id)
+        $shiftsList = $shifts ?? ShiftAssignment::with('workSchedule')->where('employee_id', $employee->id)
             ->whereIn('status', [ShiftStatus::Scheduled, ShiftStatus::Confirmed, ShiftStatus::Completed])
             ->where('is_day_off', false)
             ->orderBy('start_at_utc', 'asc')
@@ -28,6 +28,15 @@ class ValidateShiftConflictsAction
         $warnings = [];
 
         $total = $shiftsList->count();
+        $closedMonths = [];
+        $assignments = collect();
+        if ($total && $employee->work_schedule_id === null) {
+            $dates = $shiftsList->map(fn (ShiftAssignment $shift) => $shift->start_at_local->toDateString());
+            $assignments = $employee->workScheduleAssignments()
+                ->where('effective_from', '<=', $dates->max())
+                ->where(fn ($query) => $query->whereNull('effective_until')->orWhere('effective_until', '>=', $dates->min()))
+                ->get(['effective_from', 'effective_until']);
+        }
 
         for ($i = 0; $i < $total; $i++) {
             /** @var ShiftAssignment $current */
@@ -36,7 +45,8 @@ class ValidateShiftConflictsAction
             // 1. Checagem de competência fechada
             $year = (int) $current->start_at_local->format('Y');
             $month = (int) $current->start_at_local->format('n');
-            if (ClosedPeriod::isClosed($year, $month)) {
+            $closedMonths[$year][$month] ??= ClosedPeriod::isClosed($year, $month);
+            if ($closedMonths[$year][$month]) {
                 $monthLabel = sprintf('%02d/%04d', $month, $year);
                 $conflicts[] = [
                     'type' => 'closed_period',
@@ -47,15 +57,12 @@ class ValidateShiftConflictsAction
             }
 
             // 2. Checagem de vigência da escala atribuída
-            $hasActiveAssignment = $employee->workScheduleAssignments()
-                ->where('effective_from', '<=', $current->start_at_local->format('Y-m-d'))
-                ->where(function ($q) use ($current) {
-                    $q->whereNull('effective_until')
-                        ->orWhere('effective_until', '>=', $current->start_at_local->format('Y-m-d'));
-                })
-                ->exists();
-
-            if (! $hasActiveAssignment && $employee->work_schedule_id === null) {
+            $date = $current->start_at_local->toDateString();
+            $hasActiveAssignment = $employee->work_schedule_id !== null || $assignments->contains(
+                fn ($assignment) => $assignment->getRawOriginal('effective_from') <= $date
+                    && ($assignment->effective_until === null || $assignment->getRawOriginal('effective_until') >= $date)
+            );
+            if (! $hasActiveAssignment) {
                 $warnings[] = [
                     'type' => 'out_of_assignment_period',
                     'shift_id' => $current->id,

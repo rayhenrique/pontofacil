@@ -8,6 +8,7 @@ use App\Domain\WorkSchedule\Actions\AssignWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\ConfigureWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\GenerateCyclicShiftsAction;
 use App\Enums\LegalRegime;
+use App\Enums\ShiftStatus;
 use App\Enums\UserRole;
 use App\Enums\WorkScheduleModality;
 use App\Models\ClosedPeriod;
@@ -22,6 +23,7 @@ use App\Models\WorkSchedule;
 use App\Models\WorkScheduleAssignment;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
@@ -686,5 +688,199 @@ class ScheduleManagementTest extends TestCase
             ->assertHasErrors(['gen_work_schedule_id']);
 
         $this->assertEquals(0, ShiftAssignment::where('employee_id', $emp->id)->count());
+    }
+
+    public function test_administrative_form_validates_hidden_tolerances_and_keeps_previous_schedule_and_dates(): void
+    {
+        $employee = $this->createEmployee('Servidor Administrativo', $this->sectorA);
+        $old = $this->createAdministrativeSchedule();
+        $assignment = app(AssignWorkScheduleAction::class)->execute($employee, $old, '2026-01-01', assignedBy: $this->adminUser);
+
+        Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openCreateScheduleModal')
+            ->assertSee('Administrativo')->assertSee('Personalizado')
+            ->set('admin_days', [1, 3, 5])
+            ->set('admin_afternoon_start', '11:30')
+            ->call('saveSchedule')
+            ->assertHasErrors('template')
+            ->assertSee('O início do intervalo deve ser anterior')
+            ->set('admin_afternoon_start', '13:30')
+            ->assertSee('22h30')
+            ->set('sched_name', 'Três dias')
+            ->set('sched_tolerance', 31)
+            ->call('saveSchedule')
+            ->assertHasErrors('sched_tolerance')
+            ->assertSee('Use de 0 a 30 minutos')
+            ->set('sched_tolerance', 4)
+            ->set('showApplication', true)
+            ->set('apply_employee_ids', [$employee->id])
+            ->set('apply_effective_from', '2026-11-01')
+            ->call('saveSchedule')
+            ->assertHasNoErrors()
+            ->assertSet('showScheduleModal', false);
+
+        $new = WorkSchedule::whereName('Três dias')->sole();
+        $this->assertSame(450, $new->expected_daily_minutes);
+        $this->assertSame(1350, $new->expected_weekly_minutes);
+        $this->assertSame(4, $new->tolerance_minutes);
+        $this->assertSame(90, $new->getScheduleForDay(1)['break_minutes']);
+        $this->assertFalse($new->isWorkDay(2));
+        $this->assertSame(480, $old->refresh()->expected_daily_minutes);
+        $this->assertSame('2026-10-31', $assignment->refresh()->effective_until->toDateString());
+        $this->assertSame($old->id, $assignment->work_schedule_id);
+        $this->assertSame('2026-11-01', $new->assignments()->sole()->effective_from->toDateString());
+    }
+
+    public function test_custom_hours_use_existing_continuous_schedule_and_discount_option(): void
+    {
+        Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openCreateScheduleModal')
+            ->set('template', 'continuous')
+            ->set('cont_start_time', '')
+            ->assertSee('Complete os horários')
+            ->set('cont_start_time', '07:00')
+            ->set('cont_deduct_break', true)
+            ->set('cont_days', [2, 4])
+            ->assertSee('11h30')
+            ->call('saveSchedule')->assertHasNoErrors();
+
+        $model = WorkSchedule::sole();
+        $this->assertSame(345, $model->expected_daily_minutes);
+        $this->assertSame(690, $model->expected_weekly_minutes);
+        $this->assertSame(15, $model->getScheduleForDay(2)['break_minutes']);
+    }
+
+    public function test_night_preset_generation_individual_edit_and_cancellation_leave_cycle_intact(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-01'));
+        $employee = $this->createEmployee('Plantão Norte', $this->sectorA);
+        $component = Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openCreateScheduleModal', 'shift_12h')
+            ->call('setShiftTurn', true)
+            ->assertSet('p12_is_night', true)
+            ->assertSee('19:00 às 07:00 do dia seguinte')
+            ->assertSee('36h de descanso')
+            ->set('apply_employee_ids', [$employee->id])
+            ->call('saveSchedule')->assertHasNoErrors();
+
+        $schedule = WorkSchedule::sole();
+        $this->assertSame(WorkScheduleModality::TwelveByThirtySix, $schedule->modality);
+        $component->call('openGenerateModal')
+            ->set('gen_employee_id', $employee->id)
+            ->set('gen_schedule_id', $schedule->id)
+            ->set('gen_end_date', '2026-10-03')
+            ->call('generateCyclicShifts')->assertHasNoErrors()
+            ->assertSee('Dia seguinte');
+
+        [$first, $rest, $next] = ShiftAssignment::orderBy('start_at_local')->get();
+        $this->assertSame('2026-10-02 07:00', $first->end_at_local->format('Y-m-d H:i'));
+        $this->assertTrue($first->is_night_shift);
+        $this->assertTrue($rest->is_day_off);
+        $component->call('openEditModal', $first->id)
+            ->set('edit_break_minutes', 30)
+            ->set('edit_reason', 'Intervalo excepcional')
+            ->call('updateShift')->assertHasNoErrors();
+        $this->assertSame(690, $first->refresh()->expected_work_minutes);
+        $this->assertSame(660, $next->refresh()->expected_work_minutes);
+        $this->assertSame(60, $schedule->refresh()->cycle_data['break_minutes']);
+
+        $component->call('openEditModal', $next->id)
+            ->call('cancelShift', $next->id)
+            ->set('edit_reason', 'Tentativa após cancelamento')
+            ->call('updateShift')->assertHasErrors('edit_reason');
+        $this->assertSame(ShiftStatus::Cancelled, $next->refresh()->status);
+        $this->assertSame('Cancelado pela gestão', $next->reason);
+    }
+
+    public function test_shift_cannot_move_to_closed_month_or_be_edited_by_another_sector(): void
+    {
+        $employee = $this->createEmployee('Servidor Restrito', $this->sectorB);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        $shift = app(GenerateCyclicShiftsAction::class)->execute($employee, $schedule, '2026-11-01', '2026-11-01', '2026-11-01', assignedBy: $this->adminUser)->sole();
+        ClosedPeriod::create([
+            'year' => 2026, 'month' => 10, 'status' => 'closed',
+            'snapshot_version' => 1, 'closed_by' => $this->adminUser->id, 'closed_at' => now(),
+        ]);
+
+        Livewire::actingAs($this->managerA)->test('admin.shifts-management')
+            ->assertDontSee('Nova escala')->assertDontSee('Desativar')
+            ->call('openAssignModal', $schedule->id)
+            ->set('assign_employee_ids', [$employee->id])
+            ->assertDontSee('Servidor Restrito')
+            ->call('assignSchedule')->assertHasErrors('assign_employee_ids');
+        Livewire::actingAs($this->managerA)->test('admin.shifts-management')
+            ->call('openEditModal', $shift->id)->assertForbidden();
+
+        Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openEditModal', $shift->id)
+            ->set('edit_start_datetime', '2026-10-31T19:00')
+            ->set('edit_end_datetime', '2026-11-01T07:00')
+            ->set('edit_reason', 'Mudança de mês')
+            ->call('updateShift')->assertHasErrors('edit_start_datetime')
+            ->assertSee('A competência de destino está fechada.');
+        $this->assertSame('2026-11-01', $shift->refresh()->start_at_local->toDateString());
+        $this->assertDatabaseCount('work_schedule_assignments', 0);
+    }
+
+    public function test_24x72_generation_requires_authorized_regime_and_profile(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-01'));
+        $clt = $this->createEmployee('Equipe CLT', $this->sectorA);
+        $authorized = $this->createEmployee('Equipe municipal', $this->sectorA, LegalRegime::MunicipalStatutory);
+        LaborRuleProfile::createMunicipalStatutoryProfile('Perfil de teste', 'municipal-teste', 'Fundamento fictício de teste 24x72');
+
+        $component = Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openCreateScheduleModal', 'shift_24h')
+            ->assertSee('72h de descanso')
+            ->set('apply_employee_ids', [$clt->id, $authorized->id])
+            ->assertSee('Perfil compatível')
+            ->call('saveSchedule')->assertHasNoErrors();
+
+        $model = WorkSchedule::sole();
+        $this->assertSame($authorized->id, $model->assignments()->sole()->employee_id);
+        $component->call('openGenerateModal')
+            ->set('gen_schedule_id', $model->id)
+            ->set('gen_employee_id', $clt->id)
+            ->set('gen_end_date', '2026-10-01')
+            ->call('generateCyclicShifts')
+            ->assertHasErrors('gen_work_schedule_id')
+            ->assertSee('requer autorização normativa específica');
+        $this->assertDatabaseCount('shift_assignments', 0);
+        $component->set('gen_employee_id', $authorized->id)
+            ->call('generateCyclicShifts')->assertHasNoErrors();
+        $shift = ShiftAssignment::sole();
+        $this->assertSame($authorized->id, $shift->employee_id);
+        $this->assertSame('2026-10-02 07:00', $shift->end_at_local->format('Y-m-d H:i'));
+    }
+
+    public function test_flexible_preview_and_shift_conflicts_do_not_query_per_employee_or_per_day(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-01'));
+        LaborRuleProfile::createStandardCltProfile();
+        $employees = collect(range(1, 10))->map(fn (int $i) => $this->createEmployee('Equipe '.$i, $this->sectorA));
+        $component = Livewire::actingAs($this->adminUser)->test('admin.shifts-management')
+            ->call('openCreateScheduleModal', 'flexible_12h')
+            ->set('flex_auto_detect', false)
+            ->set('showApplication', true);
+
+        DB::enableQueryLog();
+        $component->set('apply_employee_ids', $employees->pluck('id')->all())->assertSee('Perfil compatível');
+        $previewQueries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertLessThan(12, count($previewQueries));
+        $component->set('apply_employee_ids', [])->call('saveSchedule')->assertHasNoErrors();
+        $schedule = WorkSchedule::sole();
+        $this->assertFalse($schedule->cycle_data['auto_detect_turn']);
+        $employee = $employees->first();
+        app(GenerateCyclicShiftsAction::class)->execute($employee, $schedule, '2026-10-01', '2026-10-01', '2026-10-31', assignedBy: $this->adminUser, includeOffDays: true);
+        $component->call('switchTab', 'shifts');
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $component->set('selected_employee_id', $employee->id)->assertSee('sem escala atribuída');
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertLessThan(15, count($queries));
+        $this->assertDatabaseCount('shift_assignments', 31);
     }
 }

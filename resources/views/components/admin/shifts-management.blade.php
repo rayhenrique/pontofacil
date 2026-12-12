@@ -1,7 +1,6 @@
 <?php
 
 use App\Domain\Company\Services\SectorScopeService;
-use App\Domain\WorkSchedule\Actions\AssignWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\ConfigureWorkScheduleAction;
 use App\Domain\WorkSchedule\Actions\GenerateCyclicShiftsAction;
 use App\Domain\WorkSchedule\Actions\SwapShiftsAction;
@@ -13,12 +12,12 @@ use App\Enums\UserRole;
 use App\Enums\WorkScheduleModality;
 use App\Models\ClosedPeriod;
 use App\Models\Employee;
-use App\Models\Sector;
 use App\Models\ShiftAssignment;
 use App\Models\WorkSchedule;
 use App\Models\WorkScheduleAssignment;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
@@ -27,6 +26,15 @@ use Livewire\Component;
 
 new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class extends Component
 {
+    private const CYCLIC_MODALITIES = [
+        WorkScheduleModality::TwelveByThirtySix,
+        WorkScheduleModality::FlexibleTwelveByThirtySix,
+        WorkScheduleModality::TwentyFourBySeventyTwo,
+        WorkScheduleModality::SixByOne,
+        WorkScheduleModality::CustomCycle,
+        WorkScheduleModality::VariableShifts,
+    ];
+
     public $selected_sector_id = '';
 
     public $selected_employee_id = '';
@@ -42,7 +50,9 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
     // Modal de Nova Escala / Configuração por Modelos
     public $showScheduleModal = false;
-    public $template = 'administrative'; // 'administrative', 'continuous', 'shift_12h', 'shift_24h'
+    public $template = 'administrative';
+
+    public bool $showApplication = false;
 
     public $sched_name = 'Jornada Administrativa 40h';
     public $sched_description = '';
@@ -209,6 +219,11 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->month = (int) $date->format('n');
     }
 
+    public function updatedSelectedSectorId(): void
+    {
+        $this->selected_employee_id = '';
+    }
+
     public function switchTab(string $tab): void
     {
         if (in_array($tab, ['schedules', 'assignments', 'shifts'], true)) {
@@ -254,6 +269,8 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->assign_effective_from = Carbon::today()->format('Y-m-d');
         $this->assign_effective_until = '';
         $this->assign_reason = 'Atribuição de escala';
+        $this->resetValidation();
+        $this->showViewScheduleModal = false;
         $this->showAssignModal = true;
     }
 
@@ -261,8 +278,8 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     {
         $this->validate([
             'assign_schedule_id' => 'required|exists:work_schedules,id',
-            'assign_employee_ids' => 'required|array|min:1',
-            'assign_employee_ids.*' => 'integer|exists:employees,id',
+            'assign_employee_ids' => 'required|array|min:1|exists:employees,id',
+            'assign_employee_ids.*' => 'integer',
             'assign_effective_from' => 'required|date',
             'assign_effective_until' => 'nullable|date|after_or_equal:assign_effective_from',
             'assign_reason' => 'required|string|min:4|max:255',
@@ -280,8 +297,11 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             }
 
             $employeeIds = array_map('intval', (array) $this->assign_employee_ids);
-            foreach ($employeeIds as $employeeId) {
-                $this->scopeService()->authorizeEmployee($user, Employee::find($employeeId));
+            if ($user->isManager()) {
+                $selected = Employee::whereKey($employeeIds)->get()->keyBy('id');
+                foreach ($employeeIds as $employeeId) {
+                    $this->scopeService()->authorizeEmployee($user, $selected->get($employeeId));
+                }
             }
 
             $result = app(ConfigureWorkScheduleAction::class)->applyToEmployees(
@@ -409,12 +429,12 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             $start = $schedule->cycle_data['start_time'] ?? ($isNight ? '19:00' : '07:00');
             $end = $schedule->cycle_data['end_time'] ?? ($isNight ? '07:00' : '19:00');
 
-            return sprintf('Ciclo 12×36 %s (%s às %s)', $isNight ? 'noturno' : 'diurno', $start, $end);
+            return sprintf('12×36 %s · %s às %s%s · 36h de descanso', $isNight ? 'noturno' : 'diurno', $start, $end, $isNight || $end <= $start ? ' do dia seguinte' : '');
         }
 
         if ($modality === WorkScheduleModality::FlexibleTwelveByThirtySix) {
             return sprintf(
-                'Plantonista Flexível 12×36 (Diurno: %s-%s | Noturno: %s-%s)',
+                '12×36 flexível · %s às %s ou %s às %s do dia seguinte · 36h de descanso',
                 $schedule->cycle_data['day_start_time'] ?? '07:00',
                 $schedule->cycle_data['day_end_time'] ?? '19:00',
                 $schedule->cycle_data['night_start_time'] ?? '19:00',
@@ -426,7 +446,11 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             $start = $schedule->cycle_data['start_time'] ?? '07:00';
             $end = $schedule->cycle_data['end_time'] ?? '07:00';
 
-            return sprintf('Ciclo 24×72 (%s às %s)', $start, $end);
+            return sprintf('24×72 · %s às %s do dia seguinte · 72h de descanso', $start, $end);
+        }
+
+        if (in_array($modality, self::CYCLIC_MODALITIES, true) && ! $schedule->schedule_data) {
+            return $modality->label();
         }
 
         $dayNames = [0 => 'Dom', 1 => 'Seg', 2 => 'Ter', 3 => 'Qua', 4 => 'Qui', 5 => 'Sex', 6 => 'Sáb'];
@@ -485,104 +509,36 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     }
 
     /**
-     * Retorna a situação de conformidade normativa para um colaborador e uma escala/modalidade.
+     * @return array<int, array{name: string, error: ?string}>
      */
-    public function checkNormativeAuthorization(Employee $employee, WorkSchedule|string $scheduleOrModality, ?string $effectiveDate = null): array
+    protected function authorizationPreview(Collection $employees, ?WorkSchedule $schedule, array $ids, string $date): array
     {
-        $targetDate = $effectiveDate ? Carbon::parse($effectiveDate) : Carbon::today();
-
-        $modality = null;
-        if ($scheduleOrModality instanceof WorkSchedule) {
-            $modality = $scheduleOrModality->modality;
-        } elseif (is_string($scheduleOrModality)) {
-            $modality = match ($scheduleOrModality) {
-                'shift_12h' => WorkScheduleModality::TwelveByThirtySix,
-                'flexible_12h' => WorkScheduleModality::FlexibleTwelveByThirtySix,
-                'shift_24h' => WorkScheduleModality::TwentyFourBySeventyTwo,
-                default => null,
-            };
+        if (! $ids || ! $schedule?->modality?->requiresSpecialAuthorization() || ! Carbon::canBeCreatedFromFormat($date, 'Y-m-d')) {
+            return [];
         }
 
-        if (! $modality || ! in_array($modality, [
-            WorkScheduleModality::TwelveByThirtySix,
-            WorkScheduleModality::FlexibleTwelveByThirtySix,
-            WorkScheduleModality::TwentyFourBySeventyTwo,
-        ], true)) {
-            return [
-                'status' => 'exempt',
-                'label' => 'Jornada Regular',
-                'badge' => 'bg-slate-100 text-slate-700 border-slate-200',
-                'message' => 'Escala regular sem exigência de perfil normativo especial.',
-                'can_proceed' => true,
-            ];
+        $target = Carbon::parse($date);
+        $selected = $employees->only($ids);
+        $selected->load([
+            'laborRuleProfile',
+            'laborRuleProfileAssignments' => fn ($query) => $query->activeAt($target)->with('laborRuleProfile'),
+        ]);
+
+        $checks = [];
+        $results = [];
+        foreach ($selected as $employee) {
+            // Somente na prévia, reutilizar a consulta de perfis com os mesmos critérios nesta data.
+            $key = json_encode([
+                $employee->legal_regime, $employee->normative_entity, $employee->labor_rule_profile_id,
+                $employee->laborRuleProfileAssignments->first()?->labor_rule_profile_id,
+            ], JSON_THROW_ON_ERROR);
+            if (! array_key_exists($key, $checks)) {
+                $checks[$key] = $schedule->modalityAuthorizationErrorFor($employee, $target);
+            }
+            $results[$employee->id] = ['name' => $employee->user?->name ?? 'Servidor #'.$employee->id, 'error' => $checks[$key]];
         }
 
-        $regime = $employee->legal_regime;
-        $profile = $employee->getLaborRuleProfileForDate($targetDate);
-
-        if (! $profile) {
-            return [
-                'status' => 'pending',
-                'label' => 'Pendente de Configuração',
-                'badge' => 'bg-amber-100 text-amber-800 border-amber-300',
-                'message' => "Este funcionário está cadastrado como {$regime?->label()} e não possui um perfil normativo aprovado que autorize a modalidade nesta data.",
-                'can_proceed' => false,
-            ];
-        }
-
-        if (! $profile->isApproved()) {
-            return [
-                'status' => 'pending',
-                'label' => 'Perfil em Rascunho',
-                'badge' => 'bg-amber-100 text-amber-800 border-amber-300',
-                'message' => "O perfil '{$profile->name}' está em situação de rascunho e ainda não foi aprovado pelo RH.",
-                'can_proceed' => false,
-            ];
-        }
-
-        if ($profile->isRevoked()) {
-            return [
-                'status' => 'unauthorized',
-                'label' => 'Perfil Revogado',
-                'badge' => 'bg-rose-100 text-rose-800 border-rose-300',
-                'message' => "O perfil '{$profile->name}' foi revogado e não autoriza novas atribuições de escala.",
-                'can_proceed' => false,
-            ];
-        }
-
-        if (! $profile->isEffectiveAt($targetDate)) {
-            return [
-                'status' => 'out_of_validity',
-                'label' => 'Fora da Vigência',
-                'badge' => 'bg-orange-100 text-orange-800 border-orange-300',
-                'message' => "O perfil normativo '{$profile->name}' não é válido para a data de vigência selecionada ({$targetDate->format('d/m/Y')}).",
-                'can_proceed' => false,
-            ];
-        }
-
-        $modalityKey = match ($modality) {
-            WorkScheduleModality::TwelveByThirtySix,
-            WorkScheduleModality::FlexibleTwelveByThirtySix => '12x36',
-            WorkScheduleModality::TwentyFourBySeventyTwo => '24x72',
-            default => 'regular',
-        };
-        if (! $profile->isModalityAllowed($modalityKey)) {
-            return [
-                'status' => 'unauthorized',
-                'label' => 'Não Autorizada',
-                'badge' => 'bg-rose-100 text-rose-800 border-rose-300',
-                'message' => "O perfil aprovado '{$profile->name}' não autoriza a modalidade {$modality->label()}.",
-                'can_proceed' => false,
-            ];
-        }
-
-        return [
-            'status' => 'authorized',
-            'label' => 'Autorizada',
-            'badge' => 'bg-emerald-100 text-emerald-800 border-emerald-300',
-            'message' => "Autorizado via perfil '{$profile->name}' (Aprovado).",
-            'can_proceed' => true,
-        ];
+        return $results;
     }
 
     public function openGenerateModal()
@@ -590,6 +546,8 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $startOfMonth = Carbon::createFromDate($this->year, $this->month, 1);
         $endOfMonth = $startOfMonth->copy()->endOfMonth();
 
+        $this->resetValidation();
+        $this->gen_schedule_id = '';
         $this->gen_employee_id = $this->selected_employee_id;
         $this->gen_anchor_date = $startOfMonth->format('Y-m-d');
         $this->gen_start_date = $startOfMonth->format('Y-m-d');
@@ -597,16 +555,10 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->gen_include_off_days = true;
 
         if ($this->gen_employee_id) {
-            $employee = Employee::find($this->gen_employee_id);
+            $employee = Employee::findOrFail($this->gen_employee_id);
+            $this->scopeService()->authorizeEmployee(Auth::user(), $employee);
             $schedule = $employee?->getWorkScheduleForDate($startOfMonth);
-            $isCyclic = $schedule && in_array($schedule->modality, [
-                WorkScheduleModality::TwelveByThirtySix,
-                WorkScheduleModality::FlexibleTwelveByThirtySix,
-                WorkScheduleModality::TwentyFourBySeventyTwo,
-                WorkScheduleModality::SixByOne,
-                WorkScheduleModality::CustomCycle,
-                WorkScheduleModality::VariableShifts,
-            ], true);
+            $isCyclic = $schedule && in_array($schedule->modality, self::CYCLIC_MODALITIES, true);
             $this->gen_schedule_id = $isCyclic ? (string) $schedule->id : '';
         }
 
@@ -640,6 +592,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             );
 
             $this->showGenerateModal = false;
+            $this->activeTab = 'shifts';
             $this->selected_employee_id = (string) $employee->id;
 
             $count = $generated->count();
@@ -657,6 +610,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     {
         $shift = ShiftAssignment::with('employee')->findOrFail($shiftId);
         $this->scopeService()->authorizeShift(Auth::user(), $shift);
+        $this->resetValidation();
         $this->edit_shift_id = $shift->id;
         $this->edit_start_datetime = $shift->start_at_local->format('Y-m-d\TH:i');
         $this->edit_end_datetime = $shift->end_at_local->format('Y-m-d\TH:i');
@@ -672,6 +626,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->validate([
             'edit_start_datetime' => 'required|date',
             'edit_end_datetime' => 'required|date|after:edit_start_datetime',
+            'edit_break_minutes' => 'required|integer|min:0',
             'edit_reason' => 'required|string|min:4',
         ]);
 
@@ -688,6 +643,18 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
         $startLocal = Carbon::parse($this->edit_start_datetime, $shift->timezone);
         $endLocal = Carbon::parse($this->edit_end_datetime, $shift->timezone);
+
+        if (! $shift->status->isActive() || $shift->is_day_off) {
+            $this->addError('edit_reason', 'Este registro não é um plantão ativo.');
+
+            return;
+        }
+
+        if (! $startLocal->isSameMonth($shift->start_at_local) && ClosedPeriod::isClosed($startLocal->year, $startLocal->month)) {
+            $this->addError('edit_start_datetime', 'A competência de destino está fechada.');
+
+            return;
+        }
 
         $updateData = [
             'start_at_local' => $startLocal,
@@ -725,6 +692,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->swap_shift_id = $shift->id;
         $this->swap_replacement_employee_id = '';
         $this->swap_reason = '';
+        $this->resetValidation();
         $this->showSwapModal = true;
     }
 
@@ -783,6 +751,9 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     public function openCreateScheduleModal($initialTemplate = 'administrative')
     {
         $this->scopeService()->authorizeScheduleModels(Auth::user());
+        $this->resetValidation();
+        $this->reset('sched_description', 'sched_active', 'sched_tolerance', 'sched_daily_tolerance', 'apply_reason');
+        $this->showApplication = (bool) $this->selected_employee_id;
         $this->template = $initialTemplate;
         $this->updateTemplateDefaults();
         $this->apply_effective_from = Carbon::today()->format('Y-m-d');
@@ -791,8 +762,19 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->showScheduleModal = true;
     }
 
-    public function updatedTemplate($value)
+    public function setShiftTurn(bool $night): void
     {
+        $this->p12_is_night = $night;
+        $this->p12_start_time = $night ? '19:00' : '07:00';
+        $this->p12_end_time = $night ? '07:00' : '19:00';
+        if (in_array($this->sched_name, ['Plantão 12x36 Diurno', 'Plantão 12x36 Noturno'], true)) {
+            $this->sched_name = $night ? 'Plantão 12x36 Noturno' : 'Plantão 12x36 Diurno';
+        }
+    }
+
+    public function updatedTemplate(): void
+    {
+        $this->resetValidation();
         $this->updateTemplateDefaults();
     }
 
@@ -845,10 +827,9 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         };
     }
 
-    public function getPreviewDataProperty()
+    protected function templateData(): array
     {
-        $action = app(ConfigureWorkScheduleAction::class);
-        $data = match ($this->template) {
+        return match ($this->template) {
             'administrative' => [
                 'days' => array_map('intval', (array) $this->admin_days),
                 'morning_start' => $this->admin_morning_start,
@@ -888,96 +869,75 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             default => [],
         };
 
-        return $action->preview($this->template, $data, (int) $this->year, (int) $this->month);
     }
 
-    public function saveSchedule()
+    public function getPreviewDataProperty(): ?array
     {
+        $data = $this->templateData();
+        foreach ($data as $key => $value) {
+            if (str_contains($key, 'start') || str_contains($key, 'end')) {
+                if (! is_string($value) || ! preg_match('/^(?:[01]\\d|2[0-3]):[0-5]\\d$/', $value)) {
+                    return null;
+                }
+            }
+        }
+        if (isset($data['anchor_date']) && ! Carbon::canBeCreatedFromFormat($data['anchor_date'], 'Y-m-d')) {
+            return null;
+        }
+
+        return app(ConfigureWorkScheduleAction::class)->preview($this->template, $data, (int) $this->year, (int) $this->month);
+    }
+
+    public function saveSchedule(): void
+    {
+        $this->scopeService()->authorizeScheduleModels(Auth::user());
         $this->validate([
+            'template' => 'required|in:administrative,continuous,shift_12h,shift_24h,flexible_12h',
             'sched_name' => 'required|string|min:3|max:150',
+            'sched_tolerance' => 'nullable|integer|between:0,30',
+            'sched_daily_tolerance' => 'nullable|integer|between:0,60',
+            'apply_employee_ids' => 'array|exists:employees,id',
+            'apply_employee_ids.*' => 'integer',
             'apply_effective_from' => 'nullable|date',
             'apply_effective_until' => 'nullable|date|after_or_equal:apply_effective_from',
+        ], [
+            'sched_tolerance.*' => 'Use de 0 a 30 minutos por marcação.',
+            'sched_daily_tolerance.*' => 'Use de 0 a 60 minutos por dia.',
+            'apply_effective_until.after_or_equal' => 'O fim deve ser igual ou posterior ao início da vigência.',
         ]);
 
-        $this->scopeService()->authorizeScheduleModels(Auth::user());
+        $rules = match ($this->template) {
+            'administrative' => ['admin_days.*' => 'integer|between:0,6|distinct'],
+            'continuous' => ['cont_days.*' => 'integer|between:0,6|distinct', 'cont_break_minutes' => 'nullable|integer|between:0,120'],
+            'shift_12h' => ['p12_break_minutes' => 'required|integer|between:0,120', 'p12_anchor_date' => 'required|date'],
+            'shift_24h' => ['p24_break_minutes' => 'required|integer|between:0,240', 'p24_anchor_date' => 'required|date'],
+            'flexible_12h' => ['flex_break_minutes' => 'required|integer|between:0,120', 'flex_anchor_date' => 'required|date'],
+        };
+        $this->validate($rules);
 
-        if (! empty($this->apply_employee_ids)) {
-            foreach (array_map('intval', (array) $this->apply_employee_ids) as $applyEmployeeId) {
-                $this->scopeService()->authorizeEmployee(Auth::user(), Employee::find($applyEmployeeId));
-            }
+        if (! $this->previewData) {
+            $this->addError('template', 'Confira os horários e a data do ciclo.');
+
+            return;
         }
 
         $action = app(ConfigureWorkScheduleAction::class);
+        $data = $this->templateData() + [
+            'name' => $this->sched_name,
+            'description' => $this->sched_description ?: null,
+            'active' => (bool) $this->sched_active,
+            'tolerance_minutes' => (int) $this->sched_tolerance,
+            'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
+        ];
+        $actor = Auth::user();
 
         try {
             $schedule = match ($this->template) {
-                'administrative' => $action->createAdministrative([
-                    'name' => $this->sched_name,
-                    'description' => $this->sched_description ?: null,
-                    'active' => (bool) $this->sched_active,
-                    'days' => array_map('intval', (array) $this->admin_days),
-                    'morning_start' => $this->admin_morning_start,
-                    'morning_end' => $this->admin_morning_end,
-                    'afternoon_start' => $this->admin_afternoon_start,
-                    'afternoon_end' => $this->admin_afternoon_end,
-                    'tolerance_minutes' => (int) $this->sched_tolerance,
-                    'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
-                ], Auth::user()),
-
-                'continuous' => $action->createContinuous([
-                    'name' => $this->sched_name,
-                    'description' => $this->sched_description ?: null,
-                    'active' => (bool) $this->sched_active,
-                    'days' => array_map('intval', (array) $this->cont_days),
-                    'start_time' => $this->cont_start_time,
-                    'end_time' => $this->cont_end_time,
-                    'break_minutes' => (int) $this->cont_break_minutes,
-                    'deduct_break' => (bool) $this->cont_deduct_break,
-                    'tolerance_minutes' => (int) $this->sched_tolerance,
-                    'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
-                ], Auth::user()),
-
-                'shift_12h' => $action->createShift12h([
-                    'name' => $this->sched_name,
-                    'description' => $this->sched_description ?: null,
-                    'active' => (bool) $this->sched_active,
-                    'start_time' => $this->p12_start_time,
-                    'end_time' => $this->p12_end_time,
-                    'break_minutes' => (int) $this->p12_break_minutes,
-                    'anchor_date' => $this->p12_anchor_date ?: Carbon::today()->format('Y-m-d'),
-                    'is_night_shift' => (bool) $this->p12_is_night,
-                    'tolerance_minutes' => (int) $this->sched_tolerance,
-                    'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
-                ], Auth::user()),
-
-                'shift_24h' => $action->createShift24h([
-                    'name' => $this->sched_name,
-                    'description' => $this->sched_description ?: null,
-                    'active' => (bool) $this->sched_active,
-                    'start_time' => $this->p24_start_time,
-                    'end_time' => $this->p24_end_time,
-                    'break_minutes' => (int) $this->p24_break_minutes,
-                    'anchor_date' => $this->p24_anchor_date ?: Carbon::today()->format('Y-m-d'),
-                    'tolerance_minutes' => (int) $this->sched_tolerance,
-                    'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
-                ], Auth::user()),
-
-                'flexible_12h' => $action->createFlexible12h([
-                    'name' => $this->sched_name,
-                    'description' => $this->sched_description ?: null,
-                    'active' => (bool) $this->sched_active,
-                    'day_start_time' => $this->flex_day_start,
-                    'day_end_time' => $this->flex_day_end,
-                    'night_start_time' => $this->flex_night_start,
-                    'night_end_time' => $this->flex_night_end,
-                    'break_minutes' => (int) $this->flex_break_minutes,
-                    'anchor_date' => $this->flex_anchor_date ?: Carbon::today()->format('Y-m-d'),
-                    'auto_detect_turn' => (bool) $this->flex_auto_detect,
-                    'tolerance_minutes' => (int) $this->sched_tolerance,
-                    'daily_tolerance_minutes' => (int) $this->sched_daily_tolerance,
-                ], Auth::user()),
-
-                default => throw new \Exception('Modelo não reconhecido'),
+                'administrative' => $action->createAdministrative($data, $actor),
+                'continuous' => $action->createContinuous($data, $actor),
+                'shift_12h' => $action->createShift12h($data, $actor),
+                'shift_24h' => $action->createShift24h($data, $actor),
+                'flexible_12h' => $action->createFlexible12h($data, $actor),
             };
 
             // Aplicação opcional a colaboradores
@@ -1003,7 +963,10 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             session()->flash('message', "Escala '{$schedule->name}' configurada com sucesso!{$appliedInfo}");
         } catch (AuthorizationException $e) {
             $this->addError('sched_name', 'Acesso não autorizado.');
+        } catch (ValidationException $e) {
+            $this->addError('template', collect($e->errors())->flatten()->first());
         } catch (\Throwable $e) {
+            report($e);
             $this->addError('sched_name', 'Não foi possível salvar a escala. Tente novamente.');
         }
     }
@@ -1016,31 +979,31 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         $this->scopeService()->authorizeSchedules($user);
         $this->scopeService()->validateShiftFilters($user, $this->selectedSectorIdOrNull(), $this->selectedEmployeeIdOrNull());
 
-        $sectors = $this->scopeService()->managedSectorsQuery($user)->orderBy('name')->get();
+        $canManageModels = $this->scopeService()->canManageScheduleModels($user);
+        $sectors = $this->activeTab !== 'schedules'
+            ? $this->scopeService()->managedSectorsQuery($user)->orderBy('name')->get()
+            : collect();
 
-        $employeesQuery = Employee::with('user')->orderBy('id', 'desc');
-        if ($this->selected_sector_id) {
-            $employeesQuery->where('sector_id', $this->selected_sector_id);
-        } elseif ($isManager) {
-            $employeesQuery->whereIn('sector_id', $sectors->pluck('id'));
+        $employees = new Collection;
+        $applying = $this->showScheduleModal && $canManageModels && ($this->showApplication || $this->apply_employee_ids);
+        if ($this->activeTab !== 'schedules' || $this->showAssignModal || $this->showGenerateModal || $applying) {
+            $employeesQuery = Employee::with('user:id,name')->orderByDesc('id');
+            if ($this->selected_sector_id) {
+                $employeesQuery->where('sector_id', $this->selected_sector_id);
+            } elseif ($isManager) {
+                $employeesQuery->whereIn('sector_id', $this->scopeService()->managedSectorIds($user));
+            }
+            if ($this->showAssignModal) {
+                $employeesQuery->with('sector:id,name');
+            }
+            $employees = $employeesQuery->get()->keyBy('id');
         }
-        $employees = $isManager && $sectors->isEmpty() ? collect() : $employeesQuery->get();
 
         $startOfMonth = Carbon::createFromDate($this->year, $this->month, 1)->startOfMonth();
         $endOfMonth = $startOfMonth->copy()->endOfMonth();
 
         // Modelos ativos para os modais (lista pequena e global).
-        $workSchedules = WorkSchedule::where('active', true)->orderBy('name')->get();
-
-        // Modelos cíclicos para geração de plantões (fixos usam atribuição vigente).
-        $cyclicSchedules = $workSchedules->filter(fn ($schedule) => in_array($schedule->modality, [
-            WorkScheduleModality::TwelveByThirtySix,
-            WorkScheduleModality::FlexibleTwelveByThirtySix,
-            WorkScheduleModality::TwentyFourBySeventyTwo,
-            WorkScheduleModality::SixByOne,
-            WorkScheduleModality::CustomCycle,
-            WorkScheduleModality::VariableShifts,
-        ], true))->values();
+        $workSchedules = collect();
 
         $shifts = collect();
         $conflictReport = null;
@@ -1050,16 +1013,13 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
         if ($this->activeTab === 'shifts') {
             // Carregar plantões do período
-            $shiftsQuery = ShiftAssignment::with(['employee.user', 'workSchedule', 'assignedByUser', 'swappedWithEmployee.user'])
+            $shiftsQuery = ShiftAssignment::with(['employee.user:id,name', 'workSchedule'])
                 ->forPeriod($startOfMonth, $endOfMonth)
                 ->orderBy('start_at_local', 'asc');
 
             if ($this->selected_employee_id) {
                 $shiftsQuery->where('employee_id', $this->selected_employee_id);
-            } elseif ($this->selected_sector_id) {
-                $sectorEmployeeIds = Employee::where('sector_id', $this->selected_sector_id)->pluck('id');
-                $shiftsQuery->whereIn('employee_id', $sectorEmployeeIds);
-            } elseif ($isManager) {
+            } elseif ($this->selected_sector_id || $isManager) {
                 $shiftsQuery->whereIn('employee_id', $employees->pluck('id'));
             }
 
@@ -1090,7 +1050,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
             // Validação de conflitos quando um colaborador específico está selecionado
             if ($this->selected_employee_id) {
-                $selectedEmp = Employee::find($this->selected_employee_id);
+                $selectedEmp = $employees->get($this->selected_employee_id);
                 if ($selectedEmp) {
                     $this->scopeService()->authorizeEmployee($user, $selectedEmp);
                     $conflictReport = app(ValidateShiftConflictsAction::class)->execute($selectedEmp, $shifts);
@@ -1118,7 +1078,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
         if ($this->activeTab === 'assignments') {
             // Visão 2: servidores e jornadas (atribuições versionadas com escopo)
-            $assignmentsQuery = WorkScheduleAssignment::with(['employee.user', 'employee.sector', 'workSchedule', 'assignedByUser'])
+            $assignmentsQuery = WorkScheduleAssignment::with(['employee.user:id,name', 'employee.sector:id,name', 'workSchedule'])
                 ->orderBy('effective_from', 'desc');
 
             if ($this->selected_employee_id) {
@@ -1137,7 +1097,34 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             $assignments = $isManager && $sectors->isEmpty() ? collect() : $assignmentsQuery->get();
         }
 
+        if ($this->showAssignModal || $this->showGenerateModal) {
+            $workSchedules = $this->activeTab === 'schedules' && trim($this->scheduleSearch) === ''
+                ? $schedules->where('active', true)
+                : WorkSchedule::where('active', true)->orderBy('name')->get();
+        }
+
+        $cyclicSchedules = $this->showGenerateModal
+            ? $workSchedules->filter(fn ($schedule) => in_array($schedule->modality, self::CYCLIC_MODALITIES, true))
+            : collect();
+
+        $checks = [];
+        if ($this->showAssignModal) {
+            $checks = $this->authorizationPreview($employees, $workSchedules->find($this->assign_schedule_id), $this->assign_employee_ids, $this->assign_effective_from);
+        } elseif ($applying) {
+            $modality = match ($this->template) {
+                'shift_12h' => WorkScheduleModality::TwelveByThirtySix,
+                'flexible_12h' => WorkScheduleModality::FlexibleTwelveByThirtySix,
+                'shift_24h' => WorkScheduleModality::TwentyFourBySeventyTwo,
+                default => null,
+            };
+            $draft = new WorkSchedule(['name' => $this->sched_name, 'modality' => $modality]);
+            $checks = $this->authorizationPreview($employees, $draft, $this->apply_employee_ids, $this->apply_effective_from);
+        }
+
         return [
+            'checks' => $checks,
+            'canManageModels' => $canManageModels,
+            'applying' => $applying,
             'sectors' => $sectors,
             'employees' => $employees,
             'shifts' => $shifts,
@@ -1160,17 +1147,19 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 sm:p-6">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-                <h2 class="text-xl sm:text-2xl font-bold text-slate-900">Gestão de Escalas e Plantões</h2>
-                <p class="text-xs sm:text-sm text-slate-500 mt-0.5">Programação operacional de jornadas cíclicas, plantões noturnos e folgas.</p>
+                <h2 class="text-xl sm:text-2xl font-bold text-slate-900">Escalas e plantões</h2>
+                <p class="text-xs sm:text-sm text-slate-500 mt-0.5">Crie modelos, atribua vigências e programe plantões.</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
+                @if($canManageModels)
                 <button wire:click="openCreateScheduleModal" class="inline-flex items-center justify-center px-4 py-2 bg-slate-900 text-white rounded-xl hover:bg-slate-800 text-sm font-semibold shadow-sm transition min-h-[44px]">
                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
-                    Nova Escala / Jornada
+                    Nova escala
                 </button>
+                @endif
                 <button wire:click="openGenerateModal" class="inline-flex items-center justify-center px-4 py-2 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 text-sm font-semibold shadow-sm transition min-h-[44px]">
                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                    Gerar Plantões / Ciclo
+                    Gerar plantões
                 </button>
             </div>
         </div>
@@ -1216,7 +1205,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             </div>
 
             <div>
-                <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">Colaborador</label>
+                <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">Servidor</label>
                 <select wire:model.live="selected_employee_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-indigo-500">
                     <option value="">Todos da equipe</option>
                     @foreach($employees as $emp)
@@ -1265,9 +1254,6 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
             <h3 class="text-sm font-bold text-slate-800">
                 Horários Cadastrados ({{ $schedules->count() }})
             </h3>
-            <button wire:click="openCreateScheduleModal" class="inline-flex items-center justify-center px-3 py-2 bg-slate-900 text-white rounded-xl hover:bg-slate-800 text-xs font-semibold min-h-[44px]">
-                Novo Horário
-            </button>
         </div>
 
         <!-- Desktop: tabela compacta -->
@@ -1304,15 +1290,21 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                             </td>
                             <td class="px-4 py-3 whitespace-nowrap text-right text-xs font-medium space-x-2">
                                 <button wire:click="openViewSchedule({{ $schedule->id }})" class="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer min-h-[44px]">Ver</button>
-                                <button wire:click="openAssignModal({{ $schedule->id }})" class="text-indigo-600 hover:text-indigo-900 font-semibold cursor-pointer min-h-[44px]">Atribuir</button>
-                                <button wire:click="openDeactivateModal({{ $schedule->id }})" class="text-rose-600 hover:text-rose-900 cursor-pointer min-h-[44px]">{{ $schedule->active ? 'Desativar' : 'Reativar' }}</button>
+                                @if($schedule->active)
+                                    <button wire:click="openAssignModal({{ $schedule->id }})" class="text-indigo-600 hover:text-indigo-900 font-semibold cursor-pointer min-h-[44px]">Atribuir</button>
+                                @endif
+                                @if($canManageModels)
+                                    <button wire:click="openDeactivateModal({{ $schedule->id }})" class="text-rose-600 hover:text-rose-900 cursor-pointer min-h-[44px]">{{ $schedule->active ? 'Desativar' : 'Reativar' }}</button>
+                                @endif
                             </td>
                         </tr>
                     @empty
                         <tr>
                             <td colspan="7" class="px-4 py-12 text-center text-sm text-slate-500">
                                 Nenhum horário cadastrado.<br>
-                                <button wire:click="openCreateScheduleModal" class="mt-2 text-indigo-600 hover:text-indigo-800 font-semibold">Cadastrar o primeiro horário.</button>
+                                @if($canManageModels)
+                                    <button wire:click="openCreateScheduleModal" class="mt-2 text-indigo-600 hover:text-indigo-800 font-semibold">Cadastrar o primeiro horário.</button>
+                                @endif
                             </td>
                         </tr>
                     @endforelse
@@ -1336,15 +1328,19 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                         @endif
                     </div>
                     <div class="text-xs text-slate-600">{{ $this->scheduleDaysSummary($schedule) }}</div>
-                    <div class="flex items-center gap-3 text-xs text-slate-500">
+                    <div class="flex flex-wrap items-center gap-3 text-xs text-slate-500">
                         <span>Diária: <strong class="font-mono text-slate-800">{{ $this->formatShortMinutes($schedule->expected_daily_minutes) }}</strong></span>
                         <span>Semanal: <strong class="font-mono text-slate-800">{{ $this->formatShortMinutes($schedule->calculateWeeklyMinutes()) }}</strong></span>
                         <span>Servidores: <strong class="text-slate-800">{{ $linkedCounts[$schedule->id] ?? 0 }}</strong></span>
                     </div>
                     <div class="flex flex-wrap gap-2 pt-1">
                         <button wire:click="openViewSchedule({{ $schedule->id }})" class="px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 min-h-[44px]">Ver</button>
-                        <button wire:click="openAssignModal({{ $schedule->id }})" class="px-3 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold min-h-[44px]">Atribuir</button>
-                        <button wire:click="openDeactivateModal({{ $schedule->id }})" class="px-3 py-2 border border-rose-300 text-rose-700 rounded-xl text-xs font-semibold min-h-[44px]">{{ $schedule->active ? 'Desativar' : 'Reativar' }}</button>
+                        @if($schedule->active)
+                            <button wire:click="openAssignModal({{ $schedule->id }})" class="px-3 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold min-h-[44px]">Atribuir</button>
+                        @endif
+                        @if($canManageModels)
+                            <button wire:click="openDeactivateModal({{ $schedule->id }})" class="px-3 py-2 border border-rose-300 text-rose-700 rounded-xl text-xs font-semibold min-h-[44px]">{{ $schedule->active ? 'Desativar' : 'Reativar' }}</button>
+                        @endif
                     </div>
                 </div>
             @empty
@@ -1352,7 +1348,9 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                     <svg class="w-8 h-8 mx-auto text-slate-300" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
                     <p class="mt-2 font-semibold text-slate-700">Nenhum horário cadastrado.</p>
                     <p class="text-xs mt-1">Cadastre o primeiro horário para começar a organizar as jornadas.</p>
-                    <button wire:click="openCreateScheduleModal" class="mt-3 px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold min-h-[44px]">Cadastrar horário</button>
+                    @if($canManageModels)
+                        <button wire:click="openCreateScheduleModal" class="mt-3 px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold min-h-[44px]">Cadastrar horário</button>
+                    @endif
                 </div>
             @endforelse
         </div>
@@ -1459,43 +1457,44 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         <div class="px-4 sm:px-6 py-4 border-b border-slate-100 flex items-center justify-between">
             <h3 class="text-sm font-bold text-slate-800">
-                Grade de Jornadas e Plantões ({{ $shifts->count() }} registros)
+                Plantões e folgas ({{ $shifts->count() }} registros)
             </h3>
-            <span class="text-xs text-slate-400">Timezone: America/Sao_Paulo</span>
+            <span class="text-xs text-slate-400">Horários locais</span>
         </div>
 
         <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-slate-200">
-                <thead class="bg-slate-50">
+            <table class="block w-full lg:table divide-y divide-slate-200">
+                <thead class="hidden lg:table-header-group bg-slate-50">
                     <tr>
-                        <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Colaborador</th>
+                        <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Servidor</th>
                         <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Período Programado</th>
                         <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Tipo & Escala</th>
                         <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Status & Origem</th>
                         <th class="px-4 py-3 text-right text-xs font-semibold text-slate-500 uppercase tracking-wider">Ações</th>
                     </tr>
                 </thead>
-                <tbody class="bg-white divide-y divide-slate-100">
+                <tbody class="block lg:table-row-group bg-white divide-y divide-slate-100">
                     @forelse($shifts as $shift)
-                        <tr wire:key="shift-{{ $shift->id }}" class="hover:bg-slate-50/80 transition {{ $shift->is_day_off ? 'bg-slate-50/40 text-slate-400' : '' }}">
-                            <td class="px-4 py-3 whitespace-nowrap">
+                        <tr wire:key="shift-{{ $shift->id }}" class="block lg:table-row p-3 lg:p-0 hover:bg-slate-50/80 transition {{ $shift->is_day_off ? 'bg-slate-50/40 text-slate-400' : '' }}">
+                            <td class="block lg:table-cell py-1 lg:px-3 lg:py-3 wrap-anywhere">
                                 <div class="text-sm font-bold text-slate-900">{{ $shift->employee->user->name ?? 'Colaborador #'.$shift->employee_id }}</div>
                                 <div class="text-xs text-slate-500">{{ $shift->employee->job_title ?? 'Servidor Público' }}</div>
                             </td>
-                            <td class="px-4 py-3 whitespace-nowrap">
+                            <td class="block lg:table-cell py-1 lg:px-3 lg:py-3 wrap-anywhere">
                                 @if($shift->is_day_off)
                                     <div class="text-xs font-semibold text-slate-500">{{ $shift->start_at_local->format('d/m/Y') }} — Folga</div>
                                 @else
                                     <div class="text-sm font-bold text-slate-800 font-mono">
                                         {{ $shift->start_at_local->format('d/m H:i') }} → {{ $shift->end_at_local->format('d/m H:i') }}
                                     </div>
-                                    <div class="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+                                    <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-0.5">
                                         <span class="font-mono">{{ $shift->durationInHours() }}h totais</span>
+                                        <span>· Carga {{ $this->formatShortMinutes($shift->expected_work_minutes) }}</span>
                                         @if($shift->is_night_shift)
                                             <span class="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-semibold bg-slate-800 text-slate-100">Noturno</span>
                                         @endif
                                         @if($shift->crosses_midnight)
-                                            <span class="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700">Cruza Meia-Noite</span>
+                                            <span class="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700">Dia seguinte</span>
                                         @endif
                                         @if($shift->isFlexible())
                                             <span class="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-semibold {{ $shift->turnBadgeClasses() }}">
@@ -1522,13 +1521,13 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                                     @endif
                                 @endif
                             </td>
-                            <td class="px-4 py-3 whitespace-nowrap">
+                            <td class="block lg:table-cell py-1 lg:px-3 lg:py-3 wrap-anywhere">
                                 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium {{ $shift->is_day_off ? 'bg-slate-100 text-slate-600' : 'bg-indigo-50 text-indigo-700 border border-indigo-200' }}">
                                     {{ $shift->shift_type->label() }}
                                 </span>
                                 <div class="text-xs text-slate-500 mt-0.5">{{ $shift->workSchedule?->name ?? 'Escala não vinculada' }}</div>
                             </td>
-                            <td class="px-4 py-3 whitespace-nowrap">
+                            <td class="block lg:table-cell py-1 lg:px-3 lg:py-3 wrap-anywhere">
                                 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold {{ match($shift->status) {
                                     ShiftStatus::Scheduled => 'bg-sky-50 text-sky-700 border border-sky-200',
                                     ShiftStatus::Confirmed => 'bg-emerald-50 text-emerald-700 border border-emerald-200',
@@ -1540,11 +1539,11 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                                 </span>
                                 <div class="text-[11px] text-slate-400 mt-0.5">{{ $shift->origin->label() }}</div>
                             </td>
-                            <td class="px-4 py-3 whitespace-nowrap text-right text-xs font-medium space-x-2">
+                            <td class="block lg:table-cell py-1 lg:px-3 lg:py-3 wrap-anywhere lg:text-right text-xs font-medium space-x-3">
                                 @if(!$shift->is_day_off && $shift->status->isActive())
-                                    <button wire:click="openEditModal({{ $shift->id }})" class="text-indigo-600 hover:text-indigo-900 font-semibold cursor-pointer">Editar</button>
-                                    <button wire:click="openSwapModal({{ $shift->id }})" class="text-purple-600 hover:text-purple-900 font-semibold cursor-pointer">Permutar</button>
-                                    <button wire:click="cancelShift({{ $shift->id }})" class="text-rose-600 hover:text-rose-900 cursor-pointer">Cancelar</button>
+                                    <button wire:click="openEditModal({{ $shift->id }})" class="text-indigo-600 hover:text-indigo-900 font-semibold min-h-10 cursor-pointer">Editar</button>
+                                    <button wire:click="openSwapModal({{ $shift->id }})" class="text-purple-600 hover:text-purple-900 font-semibold min-h-10 cursor-pointer">Permutar</button>
+                                    <button wire:confirm="Cancelar este plantão?" wire:click="cancelShift({{ $shift->id }})" class="text-rose-600 hover:text-rose-900 min-h-10 cursor-pointer">Cancelar</button>
                                 @endif
                             </td>
                         </tr>
@@ -1569,12 +1568,15 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showGenerateModal', false)"></div>
         <div class="flex min-h-screen items-center justify-center p-4">
             <div class="relative z-10 w-full max-w-xl bg-white rounded-2xl p-6 shadow-2xl text-left space-y-4">
-                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Gerador de Escalas Cíclicas e Plantões</h3>
+                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Gerar plantões</h3>
                 <form wire:submit="generateCyclicShifts" class="space-y-4">
+                    @if($errors->any())
+                        <p role="alert" class="text-sm text-rose-700">{{ $errors->first() }}</p>
+                    @endif
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Colaborador</label>
-                        <select wire:model.live="gen_employee_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white" required>
-                            <option value="">Selecione um colaborador</option>
+                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Servidor</label>
+                        <select wire:model="gen_employee_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white" required>
+                            <option value="">Selecione um servidor</option>
                             @foreach($employees as $emp)
                                 <option value="{{ $emp->id }}">{{ $emp->user->name ?? 'Colaborador #'.$emp->id }} ({{ $emp->job_title }})</option>
                             @endforeach
@@ -1584,42 +1586,56 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
                     <div>
                         <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Modelo de Escala</label>
-                        <select wire:model="gen_schedule_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white" required>
+                        <select wire:model.live="gen_schedule_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white" required>
                             <option value="">Selecione a escala</option>
                             @foreach($cyclicSchedules as $ws)
                                 <option value="{{ $ws->id }}">{{ $ws->name }} ({{ $ws->modality?->label() ?? 'Semanal' }})</option>
                             @endforeach
                         </select>
                         @error('gen_schedule_id') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
-                        <p class="text-[11px] text-slate-500 mt-1">Somente escalas cíclicas (12×36, 24×72, 6×1 ou personalizadas). Horários fixos usam a atribuição vigente.</p>
+                        @if($cycle = $cyclicSchedules->firstWhere('id', $gen_schedule_id))
+                            <div class="mt-2 rounded-xl bg-indigo-50 p-3 text-sm text-indigo-950">
+                                <p class="font-semibold">{{ $this->scheduleDaysSummary($cycle) }}</p>
+                                <p class="text-xs mt-1">Carga diária de {{ $this->formatShortMinutes($cycle->expected_daily_minutes) }} · {{ $this->formatShortMinutes($cycle->calculateWeeklyMinutes()) }} por semana em média</p>
+                                @if($cycle->modality?->requiresSpecialAuthorization())
+                                    <p class="text-xs mt-1">A geração depende de autorização normativa vigente.</p>
+                                @endif
+                                @if(!empty($cycle->cycle_data['anchor_date']))
+                                    <button type="button" wire:click="$set('gen_anchor_date', @js($cycle->cycle_data['anchor_date']))" class="mt-2 text-xs text-indigo-700 font-semibold">Usar referência do modelo · {{ $cycle->cycle_data['anchor_date'] }}</button>
+                                @endif
+                            </div>
+                        @else
+                            <p class="text-xs mt-1 text-slate-500">Horários fixos usam a vigência atribuída.</p>
+                        @endif
                     </div>
 
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
-                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Data Âncora</label>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Dia de referência</label>
                             <input type="date" wire:model="gen_anchor_date" class="block w-full px-2.5 py-2 text-xs border border-slate-300 rounded-xl font-mono" required>
                             @error('gen_anchor_date') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                         </div>
                         <div>
-                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Início do Ciclo</label>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Gerar de</label>
                             <input type="date" wire:model="gen_start_date" class="block w-full px-2.5 py-2 text-xs border border-slate-300 rounded-xl font-mono" required>
                             @error('gen_start_date') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                         </div>
                         <div>
-                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Fim do Ciclo</label>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Até</label>
                             <input type="date" wire:model="gen_end_date" class="block w-full px-2.5 py-2 text-xs border border-slate-300 rounded-xl font-mono" required>
                             @error('gen_end_date') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                         </div>
                     </div>
 
+                    <p class="text-xs text-slate-600">Use como referência um dia de trabalho do ciclo. Para um único dia, use a mesma data nos dois limites.</p>
                     <div class="flex items-center gap-2 pt-1">
                         <input type="checkbox" id="gen_off" wire:model="gen_include_off_days" class="rounded text-indigo-600 focus:ring-indigo-500">
-                        <label for="gen_off" class="text-xs text-slate-700">Incluir registros explícitos de folga no calendário</label>
+                        <label for="gen_off" class="text-xs text-slate-700">Registrar folgas no calendário</label>
                     </div>
 
                     <div class="pt-4 border-t flex justify-end gap-2">
                         <button type="button" wire:click="$set('showGenerateModal', false)" class="px-4 py-2 border rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50">Cancelar</button>
-                        <button type="submit" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 shadow-sm">Gerar Ciclo</button>
+                        <button type="submit" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 shadow-sm">Gerar plantões</button>
                     </div>
                 </form>
             </div>
@@ -1633,8 +1649,12 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showEditModal', false)"></div>
         <div class="flex min-h-screen items-center justify-center p-4">
             <div class="relative z-10 w-full max-w-lg bg-white rounded-2xl p-6 shadow-2xl text-left space-y-4">
-                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Editar Plantão Previsto</h3>
+                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Editar plantão previsto</h3>
                 <form wire:submit="updateShift" class="space-y-4">
+                    <p class="text-sm text-slate-600">A alteração vale apenas para este plantão. Para a virada de dia, informe a data da saída.</p>
+                    @if($errors->any())
+                        <p role="alert" class="text-sm text-rose-700">{{ $errors->first() }}</p>
+                    @endif
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Início Local</label>
@@ -1664,7 +1684,6 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                     <div>
                         <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Justificativa da Alteração</label>
                         <textarea wire:model="edit_reason" rows="3" placeholder="Informe o motivo administrativo da mudança de horário" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl" required></textarea>
-                        @error('edit_reason') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                     </div>
                     <div class="pt-4 border-t flex justify-end gap-2">
                         <button type="button" wire:click="$set('showEditModal', false)" class="px-4 py-2 border rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50">Cancelar</button>
@@ -1682,10 +1701,13 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showSwapModal', false)"></div>
         <div class="flex min-h-screen items-center justify-center p-4">
             <div class="relative z-10 w-full max-w-lg bg-white rounded-2xl p-6 shadow-2xl text-left space-y-4">
-                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Autorizar Permuta / Troca de Plantão</h3>
+                <h3 class="text-lg font-bold text-slate-900 border-b pb-2">Permutar plantão</h3>
                 <form wire:submit="executeSwap" class="space-y-4">
+                    @if($errors->any())
+                        <p role="alert" class="text-sm text-rose-700">{{ $errors->first() }}</p>
+                    @endif
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Colaborador Substituto</label>
+                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Servidor substituto</label>
                         <select wire:model="swap_replacement_employee_id" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white" required>
                             <option value="">Selecione o substituto</option>
                             @foreach($employees as $emp)
@@ -1695,7 +1717,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                         @error('swap_replacement_employee_id') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Motivo / Requerimento da Permuta</label>
+                        <label class="block text-xs font-semibold text-slate-700 uppercase mb-1">Motivo da permuta</label>
                         <textarea wire:model="swap_reason" rows="3" placeholder="Descreva o requerimento formal de permuta assinado entre os colaboradores" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl" required></textarea>
                         @error('swap_reason') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
                     </div>
@@ -1709,503 +1731,190 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
     </div>
     @endif
 
-    <!-- MODAL DE CRIAÇÃO / CONFIGURAÇÃO DE ESCALAS POR MODELO -->
-    @if($showScheduleModal)
-    <div class="fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true">
+    @if($showScheduleModal && $canManageModels)
+    @php
+        $plantao = in_array($template, ['shift_12h', 'shift_24h', 'flexible_12h'], true);
+        $group = $plantao ? 'shift_12h' : $template;
+        $prefix = match ($template) {
+            'shift_12h' => 'p12', 'shift_24h' => 'p24', 'flexible_12h' => 'flex',
+            'continuous' => 'cont', default => 'admin',
+        };
+        $days = $template === 'continuous' ? $cont_days : $admin_days;
+        $week = [1 => 'Seg', 2 => 'Ter', 3 => 'Qua', 4 => 'Qui', 5 => 'Sex', 6 => 'Sáb', 0 => 'Dom'];
+        $times = match ($template) {
+            'administrative' => ['admin_morning_start' => 'Entrada', 'admin_morning_end' => 'Pausa', 'admin_afternoon_start' => 'Retorno', 'admin_afternoon_end' => 'Saída'],
+            'flexible_12h' => ['flex_day_start' => 'Entrada diurna', 'flex_day_end' => 'Saída diurna', 'flex_night_start' => 'Entrada noturna', 'flex_night_end' => 'Saída noturna'],
+            default => [$prefix.'_start_time' => 'Entrada', $prefix.'_end_time' => 'Saída'],
+        };
+        $preview = $this->previewData;
+        $advancedError = $errors->hasAny(['sched_description', 'sched_tolerance', 'sched_daily_tolerance', 'sched_active', 'flex_auto_detect']);
+    @endphp
+    <div class="fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="schedule-heading">
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showScheduleModal', false)"></div>
-        <div class="flex min-h-screen items-center justify-center p-3 sm:p-4">
-            <div class="relative z-10 w-full max-w-3xl bg-white rounded-3xl p-5 sm:p-7 shadow-2xl text-left space-y-6 max-h-[90vh] overflow-y-auto">
-                <div class="flex items-center justify-between border-b border-slate-100 pb-4">
-                    <div>
-                        <h3 class="text-xl font-bold text-slate-900">Configurar Jornada ou Escala</h3>
-                        <p class="text-xs text-slate-500 mt-0.5">Selecione o modelo desejado para criar a regra de frequência sem complicação.</p>
-                    </div>
-                    <button type="button" wire:click="$set('showScheduleModal', false)" class="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100">
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
-                    </button>
+        <div class="flex min-h-screen items-center justify-center p-2 sm:p-4">
+            <form wire:submit="saveSchedule" novalidate class="relative w-full min-w-0 max-w-2xl rounded-2xl bg-white shadow-2xl text-sm text-slate-700">
+                <div class="flex items-center justify-between border-b border-slate-100 px-4 py-3 sm:px-6">
+                    <h3 id="schedule-heading" class="font-bold text-lg text-slate-900">Nova escala</h3>
+                    <button type="button" wire:click="$set('showScheduleModal', false)" class="size-10 rounded-xl text-xl hover:bg-slate-100" aria-label="Fechar">×</button>
                 </div>
-
-                <!-- SELETOR DE MODELOS INTUITIVOS -->
-                <div>
-                    <label class="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">Selecione o Modelo de Jornada</label>
-                    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                        <button type="button" wire:click="$set('template', 'administrative')"
-                            class="p-3 text-left rounded-2xl border-2 transition flex flex-col justify-between {{ $template === 'administrative' ? 'border-indigo-600 bg-indigo-50/60 ring-2 ring-indigo-600/20' : 'border-slate-200 hover:border-slate-300 bg-white' }}">
-                            <div class="flex items-center justify-between">
-                                <span class="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-xs">ADM</span>
-                                @if($template === 'administrative')<span class="w-2 h-2 rounded-full bg-indigo-600"></span>@endif
-                            </div>
-                            <div class="mt-3">
-                                <div class="text-xs font-bold text-slate-900">Administrativo</div>
-                                <div class="text-[10px] text-slate-500 mt-0.5 leading-tight">2 turnos c/ intervalo (ex: 8h-12h/13h-17h)</div>
-                            </div>
-                        </button>
-
-                        <button type="button" wire:click="$set('template', 'continuous')"
-                            class="p-3 text-left rounded-2xl border-2 transition flex flex-col justify-between {{ $template === 'continuous' ? 'border-emerald-600 bg-emerald-50/60 ring-2 ring-emerald-600/20' : 'border-slate-200 hover:border-slate-300 bg-white' }}">
-                            <div class="flex items-center justify-between">
-                                <span class="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center font-bold text-xs">6H</span>
-                                @if($template === 'continuous')<span class="w-2 h-2 rounded-full bg-emerald-600"></span>@endif
-                            </div>
-                            <div class="mt-3">
-                                <div class="text-xs font-bold text-slate-900">Horário Corrido</div>
-                                <div class="text-[10px] text-slate-500 mt-0.5 leading-tight">1 turno sem interrupção (ex: 7h-13h)</div>
-                            </div>
-                        </button>
-
-                        <button type="button" wire:click="$set('template', 'shift_12h')"
-                            class="p-3 text-left rounded-2xl border-2 transition flex flex-col justify-between {{ $template === 'shift_12h' ? 'border-blue-600 bg-blue-50/60 ring-2 ring-blue-600/20' : 'border-slate-200 hover:border-slate-300 bg-white' }}">
-                            <div class="flex items-center justify-between">
-                                <span class="w-7 h-7 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-xs">12h</span>
-                                @if($template === 'shift_12h')<span class="w-2 h-2 rounded-full bg-blue-600"></span>@endif
-                            </div>
-                            <div class="mt-3">
-                                <div class="text-xs font-bold text-slate-900">Plantão 12x36</div>
-                                <div class="text-[10px] text-slate-500 mt-0.5 leading-tight">12h de serviço x 36h descanso. Exige norma autorizada para o regime.</div>
-                            </div>
-                        </button>
-
-                        <button type="button" wire:click="$set('template', 'flexible_12h')"
-                            class="p-3 text-left rounded-2xl border-2 transition flex flex-col justify-between {{ $template === 'flexible_12h' ? 'border-teal-600 bg-teal-50/60 ring-2 ring-teal-600/20' : 'border-slate-200 hover:border-slate-300 bg-white' }}">
-                            <div class="flex items-center justify-between">
-                                <span class="w-7 h-7 rounded-lg bg-teal-100 text-teal-700 flex items-center justify-center font-bold text-xs">Flex</span>
-                                @if($template === 'flexible_12h')<span class="w-2 h-2 rounded-full bg-teal-600"></span>@endif
-                            </div>
-                            <div class="mt-3">
-                                <div class="text-xs font-bold text-slate-900">Plantonista Flexível 12x36</div>
-                                <div class="text-[10px] text-slate-500 mt-0.5 leading-tight">Plantões de 12 horas com possibilidade de alternar entre turnos diurnos e noturnos. Reconhecimento automático pelas marcações de ponto, com controle de descanso e apuração de horas.</div>
-                            </div>
-                        </button>
-
-                        <button type="button" wire:click="$set('template', 'shift_24h')"
-                            class="p-3 text-left rounded-2xl border-2 transition flex flex-col justify-between {{ $template === 'shift_24h' ? 'border-purple-600 bg-purple-50/60 ring-2 ring-purple-600/20' : 'border-slate-200 hover:border-slate-300 bg-white' }}">
-                            <div class="flex items-center justify-between">
-                                <span class="w-7 h-7 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center font-bold text-xs">24h</span>
-                                @if($template === 'shift_24h')<span class="w-2 h-2 rounded-full bg-purple-600"></span>@endif
-                            </div>
-                            <div class="mt-3">
-                                <div class="text-xs font-bold text-slate-900">Plantão 24x72</div>
-                                <div class="text-[10px] text-slate-500 mt-0.5 leading-tight">24h de serviço x 72h descanso. Só com norma configurada pelo RH.</div>
-                            </div>
-                        </button>
+                <div class="space-y-4 p-4 sm:px-6">
+                    <div role="group" aria-label="Modalidade" class="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+                        @foreach(['administrative' => 'Administrativo', 'shift_12h' => 'Plantão', 'continuous' => 'Personalizado'] as $option => $label)
+                            <button type="button" aria-pressed="{{ $group === $option ? 'true' : 'false' }}"
+                                @if($group !== $option) wire:click="$set('template', '{{ $option }}')" @endif
+                                class="min-h-11 rounded-lg text-xs sm:text-sm font-semibold wrap-anywhere {{ $group === $option ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:bg-slate-50' }}">{{ $label }}</button>
+                        @endforeach
                     </div>
-                    <p class="text-[11px] text-slate-500 mt-2">Plantões especiais valem somente para regimes com autorização normativa configurada. Sem norma, a atribuição é recusada com explicação — o ponto continua liberado.</p>
-                </div>
-
-                <form wire:submit="saveSchedule" class="space-y-5">
-                    <!-- IDENTIFICAÇÃO DA ESCALA -->
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div class="sm:col-span-2">
-                            <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Nome Identificador da Escala</label>
-                            <input type="text" wire:model="sched_name" class="block w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500" required>
-                            @error('sched_name') <span class="text-rose-500 text-xs">{{ $message }}</span> @enderror
-                        </div>
-                        <div class="flex items-center pt-5 sm:pt-6">
-                            <label class="inline-flex items-center gap-2 cursor-pointer">
-                                <input type="checkbox" wire:model="sched_active" class="rounded text-indigo-600 focus:ring-indigo-500">
-                                <span class="text-xs font-semibold text-slate-700">Situação Ativa</span>
+                    @if($plantao)
+                        <label class="block font-semibold">Ciclo e turno
+                            <select wire:model.live="template" class="block w-full mt-1 rounded-xl border border-slate-300 p-2.5 font-normal">
+                                <option value="shift_12h">12×36 fixo</option>
+                                <option value="flexible_12h">12×36 flexível · diurno e noturno</option>
+                                <option value="shift_24h">24×72 · autorização específica</option>
+                            </select>
+                        </label>
+                        @if($template === 'shift_24h')
+                            <p class="rounded-xl bg-amber-50 p-3 text-xs text-amber-900">Atribuir e gerar plantões 24×72 exige regime compatível e perfil vigente que autorize esse ciclo. O perfil CLT padrão não autoriza 24×72.</p>
+                        @elseif($template === 'shift_12h')
+                            <div class="flex flex-wrap gap-2">
+                                <button type="button" wire:click="setShiftTurn(false)" class="min-h-10 flex-1 rounded-xl border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-50">Diurno · 07h–19h</button>
+                                <button type="button" wire:click="setShiftTurn(true)" class="min-h-10 flex-1 rounded-xl border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-50">Noturno · 19h–07h</button>
+                            </div>
+                        @endif
+                    @else
+                        <fieldset wire:key="week-{{ $prefix }}">
+                            <legend class="font-semibold">{{ $template === 'continuous' ? 'Horário corrido' : 'Dois períodos' }}</legend>
+                            <div class="flex items-center justify-between text-xs">
+                                <span>Dias de trabalho</span>
+                                <button type="button" wire:click="$set('{{ $prefix }}_days', [1,2,3,4,5])" class="min-h-9 font-semibold text-indigo-700">Segunda a sexta</button>
+                            </div>
+                            <div class="grid grid-cols-7 gap-1">
+                                @foreach($week as $number => $day)
+                                    <label class="cursor-pointer">
+                                        <input class="peer sr-only" type="checkbox" wire:model.live="{{ $prefix }}_days" value="{{ $number }}">
+                                        <span class="grid min-h-11 place-items-center rounded-lg border border-slate-200 text-xs font-semibold peer-focus-visible:ring-2 peer-checked:bg-indigo-600 peer-checked:text-white">{{ $day }}</span>
+                                    </label>
+                                @endforeach
+                            </div>
+                        </fieldset>
+                    @endif
+                    <div wire:key="hours-{{ $template }}" class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        @foreach($times as $field => $label)
+                            <label class="min-w-0 text-xs font-semibold {{ count($times) === 2 ? 'sm:col-span-2' : '' }}">{{ $label }}
+                                <input type="time" wire:model.live="{{ $field }}" required class="mt-1 block w-full min-w-0 rounded-xl border border-slate-300 px-2 py-2 text-sm font-normal">
                             </label>
-                        </div>
-                    </div>
-
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Descrição (Opcional)</label>
-                        <input type="text" wire:model="sched_description" placeholder="Ex: Plantões de 12 horas com alternância entre turnos diurnos e noturnos" class="block w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500">
-                    </div>
-
-                    <!-- FORMULÁRIO CONDICIONAL CONFORME MODELO -->
-                    @if($template === 'administrative')
-                    <!-- MODELO A: ADMINISTRATIVO -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center gap-2">
-                            <span class="w-2 h-2 rounded-full bg-indigo-600"></span>
-                            Parâmetros da Jornada Administrativa
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1.5">Dias de Trabalho na Semana</label>
-                            <div class="flex flex-wrap gap-2">
-                                @php
-                                    $weekdays = [1 => 'Seg', 2 => 'Ter', 3 => 'Qua', 4 => 'Qui', 5 => 'Sex', 6 => 'Sáb', 7 => 'Dom'];
-                                @endphp
-                                @foreach($weekdays as $dNum => $dLabel)
-                                <label class="inline-flex items-center px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition {{ in_array($dNum, (array)$admin_days) ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs' : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100' }}">
-                                    <input type="checkbox" wire:model.live="admin_days" value="{{ $dNum }}" class="sr-only">
-                                    {{ $dLabel }}
+                        @endforeach
+                        @if($template !== 'administrative')
+                            <label class="min-w-0 text-xs font-semibold sm:col-span-2">Intervalo (min)
+                                <input type="number" wire:model.live.debounce.300ms="{{ $prefix }}_break_minutes" min="0" max="{{ $template === 'shift_24h' ? 240 : 120 }}" class="mt-1 block w-full rounded-xl border border-slate-300 p-2 text-sm font-normal">
+                            </label>
+                            @if($plantao)
+                                <label class="min-w-0 text-xs font-semibold sm:col-span-2">Primeiro plantão
+                                    <input type="date" wire:model.live="{{ $prefix }}_anchor_date" required class="mt-1 block w-full min-w-0 rounded-xl border border-slate-300 p-2 text-sm font-normal">
                                 </label>
-                                @endforeach
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Entrada Manhã</label>
-                                <input type="time" wire:model.live="admin_morning_start" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Início Intervalo</label>
-                                <input type="time" wire:model.live="admin_morning_end" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Fim Intervalo</label>
-                                <input type="time" wire:model.live="admin_afternoon_start" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Saída Tarde</label>
-                                <input type="time" wire:model.live="admin_afternoon_end" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                        </div>
-                    </div>
-                    @endif
-
-                    @if($template === 'continuous')
-                    <!-- MODELO B: HORÁRIO CORRIDO -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center gap-2">
-                            <span class="w-2 h-2 rounded-full bg-emerald-600"></span>
-                            Parâmetros do Horário Corrido
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1.5">Dias de Trabalho na Semana</label>
-                            <div class="flex flex-wrap gap-2">
-                                @php
-                                    $weekdays = [1 => 'Seg', 2 => 'Ter', 3 => 'Qua', 4 => 'Qui', 5 => 'Sex', 6 => 'Sáb', 7 => 'Dom'];
-                                @endphp
-                                @foreach($weekdays as $dNum => $dLabel)
-                                <label class="inline-flex items-center px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition {{ in_array($dNum, (array)$cont_days) ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs' : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100' }}">
-                                    <input type="checkbox" wire:model.live="cont_days" value="{{ $dNum }}" class="sr-only">
-                                    {{ $dLabel }}
-                                </label>
-                                @endforeach
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Entrada Única</label>
-                                <input type="time" wire:model.live="cont_start_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Saída Única</label>
-                                <input type="time" wire:model.live="cont_end_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Pausa/Intervalo (minutos)</label>
-                                <input type="number" wire:model.live="cont_break_minutes" min="0" max="120" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl">
-                            </div>
-                        </div>
-
-                        <div class="flex items-center gap-2 pt-1">
-                            <input type="checkbox" id="cont_deduct" wire:model.live="cont_deduct_break" class="rounded text-emerald-600 focus:ring-emerald-500">
-                            <label for="cont_deduct" class="text-xs text-slate-700">Deduzir pausa da carga horária efetiva (se desmarcado, a pausa é remunerada/integrada)</label>
-                        </div>
-                    </div>
-                    @endif
-
-                    @if($template === 'shift_12h')
-                    <!-- MODELO C: PLANTÃO 12H -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center gap-2">
-                            <span class="w-2 h-2 rounded-full bg-blue-600"></span>
-                            Parâmetros do Plantão 12x36
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Horário de Início</label>
-                                <input type="time" wire:model.live="p12_start_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Horário de Término</label>
-                                <input type="time" wire:model.live="p12_end_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Intervalo Intrajornada (min)</label>
-                                <input type="number" wire:model.live="p12_break_minutes" min="0" max="120" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Data-Âncora do Primeiro Plantão</label>
-                                <input type="date" wire:model.live="p12_anchor_date" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                <span class="text-[10px] text-slate-500">Define o primeiro dia de trabalho para projeção do ciclo alternado 12x36.</span>
-                            </div>
-                            <div class="pt-3">
-                                <label class="inline-flex items-center gap-2 cursor-pointer">
-                                    <input type="checkbox" wire:model.live="p12_is_night" class="rounded text-blue-600 focus:ring-blue-500">
-                                    <span class="text-xs text-slate-700 font-medium">Plantão Noturno (atravessa meia-noite, ex: 19:00 às 07:00)</span>
-                                </label>
-                            </div>
-                        </div>
-                    </div>
-                    @endif
-
-                    @if($template === 'shift_24h')
-                    <!-- MODELO D: PLANTÃO 24H -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center justify-between">
-                            <span class="flex items-center gap-2">
-                                <span class="w-2 h-2 rounded-full bg-purple-600"></span>
-                                Parâmetros do Plantão 24x72
-                            </span>
-                            <span class="text-[10px] px-2 py-0.5 bg-amber-100 text-amber-800 rounded-md font-semibold">Exige Autorização Normativa</span>
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Horário de Início</label>
-                                <input type="time" wire:model.live="p24_start_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Horário de Término (dia seguinte)</label>
-                                <input type="time" wire:model.live="p24_end_time" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Intervalo Regulamentar (min)</label>
-                                <input type="number" wire:model.live="p24_break_minutes" min="0" max="240" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            </div>
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1">Data-Âncora do Primeiro Plantão</label>
-                            <input type="date" wire:model.live="p24_anchor_date" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                            <span class="text-[10px] text-slate-500">Define o primeiro dia de plantão (24h de serviço seguidas de 72h de descanso legal).</span>
-                        </div>
-                    </div>
-                    @endif
-
-                    @if($template === 'flexible_12h')
-                    <!-- MODELO E: PLANTONISTA FLEXÍVEL 12X36 -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-4">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center justify-between">
-                            <span class="flex items-center gap-2">
-                                <span class="w-2 h-2 rounded-full bg-teal-600"></span>
-                                Parâmetros do Plantonista Flexível 12x36
-                            </span>
-                            <span class="text-[10px] px-2 py-0.5 bg-teal-100 text-teal-800 rounded-md font-semibold">Reconhecimento Inteligente</span>
-                        </div>
-
-                        <div class="p-3 bg-teal-50/60 rounded-xl border border-teal-100 text-xs text-teal-900 leading-relaxed">
-                            <strong>Como funciona:</strong> O colaborador mantém escala única 12x36. O sistema identifica se o plantão realizado foi <strong>Diurno</strong> (07h às 19h) ou <strong>Noturno</strong> (19h às 07h do dia seguinte) diretamente pelas batidas de ponto, apura os adicionais noturnos corretos e valida o descanso de 36 horas entre plantões.
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            <!-- Referência Diurna -->
-                            <div class="p-3 bg-white rounded-xl border border-slate-200 space-y-2">
-                                <div class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                                    <span class="w-2 h-2 rounded-full bg-amber-500"></span> Referência Diurna
-                                </div>
-                                <div class="grid grid-cols-2 gap-2">
-                                    <div>
-                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Início Diurno</label>
-                                        <input type="time" wire:model.live="flex_day_start" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                    </div>
-                                    <div>
-                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Término Diurno</label>
-                                        <input type="time" wire:model.live="flex_day_end" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <!-- Referência Noturna -->
-                            <div class="p-3 bg-white rounded-xl border border-slate-200 space-y-2">
-                                <div class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                                    <span class="w-2 h-2 rounded-full bg-indigo-600"></span> Referência Noturna
-                                </div>
-                                <div class="grid grid-cols-2 gap-2">
-                                    <div>
-                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Início Noturno</label>
-                                        <input type="time" wire:model.live="flex_night_start" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                    </div>
-                                    <div>
-                                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Término (dia seg.)</label>
-                                        <input type="time" wire:model.live="flex_night_end" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Data-Âncora do Primeiro Plantão</label>
-                                <input type="date" wire:model.live="flex_anchor_date" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                <span class="text-[10px] text-slate-500">Define o primeiro dia de plantão para alternância do ciclo 12x36.</span>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Intervalo Intrajornada (minutos)</label>
-                                <input type="number" wire:model.live="flex_break_minutes" min="0" max="120" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl" required>
-                                <span class="text-[10px] text-slate-500">Padrão CLT: 60 minutos (deduzido para 11h de trabalho efetivo).</span>
-                            </div>
-                        </div>
-
-                        <div class="flex items-center gap-2 pt-1">
-                            <input type="checkbox" id="flex_auto_detect" wire:model.live="flex_auto_detect" class="rounded text-teal-600 focus:ring-teal-500">
-                            <label for="flex_auto_detect" class="text-xs text-slate-700">Reconhecer automaticamente o turno (diurno/noturno) pelas batidas de ponto efetivas do colaborador</label>
-                        </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-2 border-t border-slate-200">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Tolerância por Batida (minutos)</label>
-                                <input type="number" wire:model.live="sched_tolerance" min="0" max="30" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl">
-                                <span class="text-[10px] text-slate-500">Padrão legal CLT (Art. 58): 5 minutos.</span>
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Tolerância Diária Máxima (minutos)</label>
-                                <input type="number" wire:model.live="sched_daily_tolerance" min="0" max="60" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl">
-                                <span class="text-[10px] text-slate-500">Padrão legal CLT (Art. 58): 10 minutos diários.</span>
-                            </div>
-                        </div>
-                    </div>
-                    @endif
-
-                    <!-- PAINEL DE PRÉVIA EM TEMPO REAL -->
-                    @php
-                        $preview = $this->previewData;
-                    @endphp
-                    <div class="p-4 bg-indigo-50/60 rounded-2xl border border-indigo-100 space-y-2">
-                        <div class="flex items-center justify-between">
-                            <span class="text-xs font-bold text-indigo-950 uppercase tracking-wide">Prévia de Carga e Jornada</span>
-                            <span class="text-[10px] text-indigo-700 font-medium">Competência atual: {{ $month }}/{{ $year }}</span>
-                        </div>
-
-                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
-                            <div class="bg-white p-2.5 rounded-xl border border-indigo-100 shadow-2xs">
-                                <div class="text-[10px] text-slate-500 uppercase font-semibold">Carga Diária</div>
-                                <div class="text-sm font-bold text-slate-900 mt-0.5">
-                                    {{ sprintf('%02dh%02d', intdiv($preview['daily_minutes'] ?? 0, 60), ($preview['daily_minutes'] ?? 0) % 60) }}
-                                </div>
-                                <div class="text-[10px] text-slate-400 font-mono">{{ $preview['daily_minutes'] ?? 0 }} min</div>
-                            </div>
-
-                            <div class="bg-white p-2.5 rounded-xl border border-indigo-100 shadow-2xs">
-                                <div class="text-[10px] text-slate-500 uppercase font-semibold">Carga Semanal</div>
-                                <div class="text-sm font-bold text-slate-900 mt-0.5">
-                                    {{ sprintf('%02dh%02d', intdiv($preview['weekly_minutes'] ?? 0, 60), ($preview['weekly_minutes'] ?? 0) % 60) }}
-                                </div>
-                                <div class="text-[10px] text-slate-400 font-mono">{{ $preview['weekly_minutes'] ?? 0 }} min</div>
-                            </div>
-
-                            <div class="bg-white p-2.5 rounded-xl border border-indigo-100 shadow-2xs col-span-2 sm:col-span-1">
-                                <div class="text-[10px] text-indigo-900 uppercase font-semibold">Previsto no Mês Real</div>
-                                <div class="text-sm font-bold text-indigo-700 mt-0.5">
-                                    {{ sprintf('%02dh%02d', intdiv($preview['monthly_expected_minutes'] ?? 0, 60), ($preview['monthly_expected_minutes'] ?? 0) % 60) }}
-                                </div>
-                                <div class="text-[10px] text-indigo-500">Sem presunção fictícia de 200h</div>
-                            </div>
-                        </div>
-
-                        @if(!empty($preview['notes']))
-                        <div class="text-[11px] text-indigo-800 font-medium pt-1">
-                            ℹ️ {{ $preview['notes'] }}
-                        </div>
+                                @if($template === 'shift_12h')
+                                    <label class="col-span-full flex items-center gap-2"><input type="checkbox" wire:model.live="p12_is_night"> Turno noturno com saída no dia seguinte</label>
+                                @endif
+                            @else
+                                <label class="flex items-center gap-2 text-xs sm:col-span-2"><input type="checkbox" wire:model.live="cont_deduct_break"> Descontar intervalo da carga</label>
+                            @endif
                         @endif
                     </div>
-
-                    <!-- ATRIBUIÇÃO A COLABORADORES COM VIGÊNCIA -->
-                    <div class="p-4 bg-slate-50/80 rounded-2xl border border-slate-200 space-y-3">
-                        <div class="text-xs font-bold text-slate-800 uppercase flex items-center justify-between">
-                            <span>Atribuir a Colaboradores (Opcional)</span>
-                            <span class="text-[10px] text-slate-500 font-normal">Preserva histórico sem sobrescrita</span>
+                    @foreach(['template', 'admin_days.*', 'cont_days.*', $prefix.'_break_minutes', $prefix.'_anchor_date'] as $field)
+                        @error($field) <p role="alert" class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                    @endforeach
+                    @if($preview)
+                        <section aria-live="polite" class="rounded-xl bg-indigo-50 p-3 text-xs text-indigo-950 space-y-2">
+                            <p class="font-semibold">
+                                @if($plantao)
+                                    {{ $template === 'shift_24h' ? '24×72 · 72h de descanso' : '12×36 · 36h de descanso' }}
+                                    @if($template === 'flexible_12h')
+                                        · {{ $flex_day_start }} às {{ $flex_day_end }} ou {{ $flex_night_start }} às {{ $flex_night_end }} do dia seguinte
+                                    @else
+                                        · {{ $template === 'shift_24h' ? $p24_start_time : $p12_start_time }} às {{ $template === 'shift_24h' ? $p24_end_time : $p12_end_time }} {{ $preview['crosses_midnight'] ? 'do dia seguinte' : '' }}
+                                    @endif
+                                @else
+                                    {{ implode(', ', array_intersect_key($week, array_flip($days))) ?: 'Sem dias selecionados' }} ·
+                                    {{ $template === 'administrative' ? "$admin_morning_start às $admin_morning_end e $admin_afternoon_start às $admin_afternoon_end" : "$cont_start_time às $cont_end_time" }}
+                                @endif
+                            </p>
+                            <dl class="grid grid-cols-3 gap-2">
+                                <div><dt>Carga Diária</dt><dd class="text-base font-bold">{{ $preview['daily_formatted'] }}</dd></div>
+                                <div><dt>Carga Semanal{{ $plantao ? ' média' : '' }}</dt><dd class="text-base font-bold">{{ $preview['weekly_formatted'] }}</dd></div>
+                                <div><dt>Previsto no Mês Real</dt><dd class="text-base font-bold">{{ $preview['monthly_expected_formatted'] }}</dd></div>
+                            </dl>
+                            <p>{{ sprintf('%02d/%04d', $month, $year) }} · {{ $preview['work_days_count'] }} dias previstos{{ $plantao ? ' · Carga nominal menos o intervalo' : '' }}</p>
+                        </section>
+                    @else
+                        <p class="text-xs text-slate-500">Complete os horários para calcular a carga.</p>
+                    @endif
+                    <label class="block font-semibold">Nome da escala
+                        <input type="text" wire:model="sched_name" class="mt-1 block w-full rounded-xl border border-slate-300 p-2 font-normal" required>
+                    </label>
+                    @error('sched_name') <p role="alert" class="text-rose-700">{{ $message }}</p> @enderror
+                    <details wire:key="advanced-{{ (int) $advancedError }}" wire:ignore.self @if($advancedError) open @endif class="rounded-xl border border-slate-200 p-3">
+                        <summary class="cursor-pointer font-semibold">Configurações avançadas{{ ! $sched_active ? ' · Inativa' : '' }}</summary>
+                        <div class="mt-3 grid gap-3 sm:grid-cols-2">
+                            <label class="sm:col-span-2">Descrição
+                                <input type="text" wire:model="sched_description" class="mt-1 block w-full rounded-xl border border-slate-300 p-2">
+                            </label>
+                            <label>Tolerância por marcação (min)
+                                <input type="number" wire:model="sched_tolerance" min="0" max="30" class="mt-1 block w-full rounded-xl border border-slate-300 p-2">
+                                @error('sched_tolerance') <span class="text-xs text-rose-700">{{ $message }}</span> @enderror
+                            </label>
+                            <label>Tolerância diária (min)
+                                <input type="number" wire:model="sched_daily_tolerance" min="0" max="60" class="mt-1 block w-full rounded-xl border border-slate-300 p-2">
+                                @error('sched_daily_tolerance') <span class="text-xs text-rose-700">{{ $message }}</span> @enderror
+                            </label>
+                            <label class="flex items-center gap-2"><input type="checkbox" wire:model.live="sched_active"> Escala ativa</label>
+                            @if($template === 'flexible_12h')
+                                <label class="flex items-center gap-2"><input type="checkbox" wire:model="flex_auto_detect"> Reconhecer turno pelas marcações</label>
+                            @endif
                         </div>
-
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Início da Vigência (Obrigatório se atribuir)</label>
-                                <input type="date" wire:model.live="apply_effective_from" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl">
-                            </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-700 mb-1">Fim da Vigência (Em aberto se vazio)</label>
-                                <input type="date" wire:model="apply_effective_until" class="block w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-xl">
-                            </div>
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1">Selecionar Colaboradores</label>
-                            <div class="max-h-36 overflow-y-auto border border-slate-200 rounded-xl bg-white p-2 divide-y divide-slate-100">
+                    </details>
+                    @if(!$applying)
+                        <button type="button" wire:click="$set('showApplication', true)" class="font-semibold text-indigo-700 min-h-10">+ Atribuir a servidores agora (opcional)</button>
+                    @else
+                        <fieldset class="space-y-3">
+                            <legend class="font-semibold">Atribuir a servidores ({{ count($apply_employee_ids) }})</legend>
+                            <p class="text-xs">Deixe a lista sem seleção para criar apenas o modelo. Uma nova vigência mantém o histórico da anterior.</p>
+                            <div class="max-h-40 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
                                 @forelse($employees as $emp)
-                                <label class="flex items-center gap-2 py-1 px-1.5 hover:bg-slate-50 rounded-lg text-xs cursor-pointer">
-                                    <input type="checkbox" wire:model.live="apply_employee_ids" value="{{ $emp->id }}" class="rounded text-indigo-600 focus:ring-indigo-500">
-                                    <span class="font-medium text-slate-800">{{ $emp->user->name ?? 'Colaborador #'.$emp->id }}</span>
-                                    <span class="text-[10px] text-slate-400">Matrícula: {{ $emp->registration_number ?? 'S/N' }}</span>
-                                </label>
+                                    <label class="flex items-center gap-2 p-2 text-xs min-h-10 wrap-anywhere">
+                                        <input type="checkbox" wire:model.live="apply_employee_ids" value="{{ $emp->id }}">
+                                        {{ $emp->user?->name }} · {{ $emp->registration_number }}
+                                    </label>
                                 @empty
-                                <div class="text-xs text-slate-400 p-2">Nenhum colaborador encontrado para o filtro.</div>
+                                    <p class="p-2">Nenhum servidor encontrado.</p>
                                 @endforelse
                             </div>
-                        </div>
-
-                        @if(in_array($template, ['shift_12h', 'shift_24h', 'flexible_12h']) && !empty($apply_employee_ids))
-                            <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
-                                <div class="flex items-center justify-between">
-                                    <span class="text-xs font-bold text-slate-800 uppercase flex items-center gap-1.5">
-                                        <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-                                        Conformidade Normativa para Escala Especial
-                                    </span>
-                                    <span class="text-[10px] text-slate-500 font-medium">Portaria 671 / MTP</span>
-                                </div>
-
-                                <div class="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                                    @php $hasUnauthorizedSchedule = false; @endphp
-                                    @foreach($apply_employee_ids as $empId)
-                                        @php
-                                            $empObj = $employees->firstWhere('id', (int) $empId) ?? Employee::find($empId);
-                                        @endphp
-                                        @if($empObj)
-                                            @php
-                                                $authStatus = $this->checkNormativeAuthorization($empObj, $template, $apply_effective_from);
-                                                if (!$authStatus['can_proceed']) {
-                                                    $hasUnauthorizedSchedule = true;
-                                                }
-                                            @endphp
-                                            <div class="p-2 rounded-lg bg-slate-50 border border-slate-200 text-xs flex flex-col gap-0.5">
-                                                <div class="flex items-center justify-between">
-                                                    <span class="font-semibold text-slate-800">{{ $empObj->user->name ?? 'Colaborador #'.$empObj->id }}</span>
-                                                    <span class="px-2 py-0.5 rounded text-[10px] font-bold border {{ $authStatus['badge'] }}">
-                                                        {{ $authStatus['label'] }}
-                                                    </span>
-                                                </div>
-                                                <p class="text-[11px] text-slate-600">{{ $authStatus['message'] }}</p>
-                                            </div>
-                                        @endif
-                                    @endforeach
-                                </div>
-
-                                @if($hasUnauthorizedSchedule)
-                                    <div class="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-900 flex items-start gap-1.5">
-                                        <svg class="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
-                                        <div>
-                                            Colaboradores com pendência normativa não terão a escala especial atribuída.
-                                            @if(Auth::user()->role === UserRole::Admin)
-                                                <a href="{{ route('admin.labor-rule-profiles') }}" target="_blank" class="font-bold underline text-indigo-700 hover:text-indigo-900 block mt-0.5">
-                                                    Configurar perfis normativos no RH →
-                                                </a>
-                                            @endif
-                                        </div>
-                                    </div>
-                                @endif
+                            @error('apply_employee_ids') <span class="text-xs text-rose-700">{{ $message }}</span> @enderror
+                            <div class="grid gap-3 sm:grid-cols-2">
+                                <label>Início da vigência
+                                    <input type="date" wire:model.live="apply_effective_from" class="block w-full rounded-xl border border-slate-300 p-2">
+                                    @error('apply_effective_from') <span class="text-xs text-rose-700">{{ $message }}</span> @enderror
+                                </label>
+                                <label>Fim (opcional)
+                                    <input type="date" wire:model="apply_effective_until" class="block w-full rounded-xl border border-slate-300 p-2">
+                                    @error('apply_effective_until') <span class="text-xs text-rose-700">{{ $message }}</span> @enderror
+                                </label>
                             </div>
-                        @endif
-                    </div>
-
-                    <div class="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
-                        <button type="button" wire:click="$set('showScheduleModal', false)" class="px-4 py-2 border border-slate-300 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50 transition min-h-[44px]">
-                            Cancelar
-                        </button>
-                        <button type="submit" class="px-5 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 shadow-sm transition min-h-[44px]">
-                            Salvar e Criar Escala
-                        </button>
-                    </div>
-                </form>
-            </div>
+                            <x-admin.schedule-authorization :checks="$checks" />
+                        </fieldset>
+                    @endif
+                </div>
+                <div class="flex justify-end gap-2 border-t border-slate-100 p-4">
+                    <button type="button" wire:click="$set('showScheduleModal', false)" class="min-h-11 rounded-xl border px-4 font-semibold">Cancelar</button>
+                    <button type="submit" class="min-h-11 rounded-xl bg-indigo-600 px-4 font-semibold text-white hover:bg-indigo-700">{{ $apply_employee_ids ? 'Criar e atribuir' : 'Criar escala' }}</button>
+                </div>
+            </form>
         </div>
     </div>
     @endif
 
     <!-- MODAL DE VISUALIZAÇÃO DE HORÁRIO -->
     @if($showViewScheduleModal)
-    @php $viewingSchedule = $viewing_schedule_id ? WorkSchedule::find($viewing_schedule_id) : null; @endphp
+    @php $viewingSchedule = $schedules->firstWhere('id', $viewing_schedule_id); @endphp
     <div class="fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Detalhes do horário">
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showViewScheduleModal', false)"></div>
         <div class="flex min-h-screen items-center justify-center p-4">
@@ -2247,7 +1956,9 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                     </div>
                     <div class="pt-4 border-t flex flex-wrap justify-end gap-2">
                         <button type="button" wire:click="$set('showViewScheduleModal', false)" class="px-4 py-2 border border-slate-300 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50 min-h-[44px]">Fechar</button>
-                        <button type="button" wire:click="openAssignModal({{ $viewingSchedule->id }})" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 min-h-[44px]">Atribuir a servidores</button>
+                        @if($viewingSchedule->active)
+                            <button type="button" wire:click="openAssignModal({{ $viewingSchedule->id }})" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 min-h-[44px]">Atribuir a servidores</button>
+                        @endif
                     </div>
                 @else
                     <p class="text-sm text-slate-500">Horário não encontrado.</p>
@@ -2291,66 +2002,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
                         @error('assign_employee_ids') <span class="text-xs font-semibold text-rose-600 mt-1 block">{{ $message }}</span> @enderror
                     </div>
 
-                    @php
-                        $selectedSchedule = $assign_schedule_id ? WorkSchedule::find($assign_schedule_id) : null;
-                        $isSpecialSchedule = $selectedSchedule && in_array($selectedSchedule->modality, [
-                            WorkScheduleModality::TwelveByThirtySix,
-                            WorkScheduleModality::FlexibleTwelveByThirtySix,
-                            WorkScheduleModality::TwentyFourBySeventyTwo,
-                        ]);
-                    @endphp
-
-                    @if($isSpecialSchedule && !empty($assign_employee_ids))
-                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-slate-800 uppercase flex items-center gap-1.5">
-                                    <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-                                    Conformidade Normativa dos Servidores
-                                </span>
-                                <span class="text-[10px] text-slate-500 font-medium">Portaria 671 / MTP</span>
-                            </div>
-
-                            <div class="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                                @php $hasUnauthorized = false; @endphp
-                                @foreach($assign_employee_ids as $empId)
-                                    @php
-                                        $empObj = $employees->firstWhere('id', (int) $empId) ?? Employee::find($empId);
-                                    @endphp
-                                    @if($empObj)
-                                        @php
-                                            $authStatus = $this->checkNormativeAuthorization($empObj, $selectedSchedule, $assign_effective_from);
-                                            if (!$authStatus['can_proceed']) {
-                                                $hasUnauthorized = true;
-                                            }
-                                        @endphp
-                                        <div class="p-2 rounded-lg bg-white border border-slate-200 text-xs flex flex-col gap-0.5">
-                                            <div class="flex items-center justify-between">
-                                                <span class="font-semibold text-slate-800">{{ $empObj->user->name ?? 'Colaborador #'.$empObj->id }}</span>
-                                                <span class="px-2 py-0.5 rounded text-[10px] font-bold border {{ $authStatus['badge'] }}">
-                                                    {{ $authStatus['label'] }}
-                                                </span>
-                                            </div>
-                                            <p class="text-[11px] text-slate-600">{{ $authStatus['message'] }}</p>
-                                        </div>
-                                    @endif
-                                @endforeach
-                            </div>
-
-                            @if($hasUnauthorized)
-                                <div class="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-900 flex items-start gap-1.5">
-                                    <svg class="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
-                                    <div>
-                                        A escala selecionada exige perfil normativo aprovado e vigente. Servidores sem perfil configurado serão recusados.
-                                        @if(Auth::user()->role === UserRole::Admin)
-                                            <a href="{{ route('admin.labor-rule-profiles') }}" target="_blank" class="font-bold underline text-indigo-700 hover:text-indigo-900 block mt-0.5">
-                                                Configurar perfis normativos no RH →
-                                            </a>
-                                        @endif
-                                    </div>
-                                </div>
-                            @endif
-                        </div>
-                    @endif
+                    <x-admin.schedule-authorization :checks="$checks" />
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label class="block text-xs font-bold text-slate-700 mb-1" for="assign-from">Início da vigência *</label>
@@ -2380,7 +2032,7 @@ new #[Layout('layouts.app')] #[Title('Gestão de Escalas e Plantões')] class ex
 
     <!-- MODAL DE DESATIVAÇÃO / REATIVAÇÃO -->
     @if($showDeactivateModal)
-    @php $deactivatingSchedule = $deactivating_schedule_id ? WorkSchedule::find($deactivating_schedule_id) : null; @endphp
+    @php $deactivatingSchedule = $schedules->firstWhere('id', $deactivating_schedule_id); @endphp
     <div class="fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Confirmar alteração de situação">
         <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs" wire:click="$set('showDeactivateModal', false)"></div>
         <div class="flex min-h-screen items-center justify-center p-4">
