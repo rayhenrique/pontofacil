@@ -291,6 +291,15 @@ class MonthlyApurationParityTest extends TestCase
         $batch = app(MonthlyJourneyBatchService::class)->forCompetence(collect([$emp]), 2026, 10);
         $journey = $batch->journeyFor($emp, Carbon::parse('2026-10-06'));
         $this->assertGreaterThan(0, $journey->physicalNightMinutes);
+
+        $reports = app(MonthlyAttendanceReportService::class);
+        $sector = $reports->getReportData(2026, 10, $this->admin, ['sector_id' => $emp->sector_id]);
+        $consolidated = $reports->getReportData(2026, 10, $this->admin);
+        $individual = app(MonthlyAttendanceReviewService::class)->resolveEmployeeReviewData($emp, 2026, 10);
+        $this->assertSame($consolidated['rows'][0], $sector['rows'][0]);
+        $this->assertSame($individual['worked_minutes'], $sector['rows'][0]['worked_minutes']);
+        $this->assertSame($individual['occurrences'], $sector['rows'][0]['occurrences']);
+        $this->assertGreaterThan(0, $sector['totals']['night_minutes']);
     }
 
     public function test_parity_month_turnover_exit_next_month(): void
@@ -398,6 +407,11 @@ class MonthlyApurationParityTest extends TestCase
 
         $this->assertTrue($closedReport['is_closed']);
         $this->assertSame(10080, $closedReport['rows'][0]['absence_minutes']);
+        $closedSector = $reports->getReportData(2026, 10, $this->admin, ['sector_id' => $employee->sector_id]);
+        $individual = app(MonthlyAttendanceReviewService::class)->resolveEmployeeReviewData($employee, 2026, 10);
+        $this->assertEquals($closedReport['rows'], $closedSector['rows']);
+        $this->assertSame(10080, $closedSector['totals']['absence_minutes']);
+        $this->assertSame($individual['scheduled_minutes'], $closedSector['rows'][0]['scheduled_minutes']);
         $this->assertSame([$absence->id], array_column($snapshot->treatment_snapshot, 'id'));
     }
 

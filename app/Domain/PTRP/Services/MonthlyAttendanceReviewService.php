@@ -516,34 +516,10 @@ class MonthlyAttendanceReviewService
 
         $empSnapshot = $snapshot?->employee_snapshot ?? [];
         $schedSnapshot = $snapshot?->schedule_snapshot ?? [];
-        $journeySnapshot = $snapshot?->journey_snapshot ?? [];
-        $treatmentsSnapshot = $snapshot?->treatment_snapshot ?? [];
-
-        $scheduledMinutes = 0;
-        $workedMinutes = 0;
-        $occurrences = [];
-        $hasIncomplete = false;
-
-        foreach ($journeySnapshot as $dayJourney) {
-            $scheduledMinutes += (int) ($dayJourney['scheduledMinutes'] ?? $dayJourney['scheduled_minutes'] ?? 0);
-            $workedMinutes += (int) ($dayJourney['workedMinutes'] ?? $dayJourney['worked_minutes'] ?? 0);
-
-            if (! empty($dayJourney['isIncomplete'])) {
-                $hasIncomplete = true;
-            }
-        }
-
-        if ($hasIncomplete) {
-            $occurrences[] = 'Registros de batida incompletos/ímpares identificados na competência';
-        }
-
-        $balanceMinutes = $workedMinutes - $scheduledMinutes;
+        $summary = $this->summarizeClosedJourneys($snapshot->journey_snapshot ?? [], $review);
 
         // Ausência de conferência registrada não significa conferência aprovada.
         $status = $review?->status ?? AttendanceReviewStatus::Pending;
-        if ($review === null) {
-            $occurrences[] = 'Aguardando conferência.';
-        }
         $hasUnresolved = $review === null;
 
         return [
@@ -556,11 +532,7 @@ class MonthlyAttendanceReviewService
             'department' => $empSnapshot['department'] ?? $employee->sector?->name ?? 'Sem setor',
             'schedule_name' => $schedSnapshot['name'] ?? 'Sem escala',
             'schedule_code' => $schedSnapshot['code'] ?? null,
-            'scheduled_minutes' => $scheduledMinutes,
-            'worked_minutes' => $workedMinutes,
-            'balance_minutes' => $balanceMinutes,
-            'occurrences' => $occurrences,
-            'occurrences_count' => count($occurrences),
+            ...$summary,
             'has_unresolved_occurrences' => $hasUnresolved,
             'status' => $status,
             'reviewed_by_name' => $review?->reviewer?->name ?? $closedPeriod->closer?->name ?? 'Sistema / RH',
@@ -569,6 +541,43 @@ class MonthlyAttendanceReviewService
             'is_closed' => true,
             'from_snapshot' => true,
             'history_unavailable' => false,
+        ];
+    }
+
+    /** @param array<array<string, mixed>> $journeys */
+    public function summarizeClosedJourneys(array $journeys, ?MonthlyAttendanceReview $review): array
+    {
+        $summary = array_fill_keys([
+            'scheduled_minutes', 'worked_minutes', 'absence_minutes', 'delay_minutes',
+            'night_minutes', 'positive_minutes', 'negative_minutes',
+        ], 0);
+        $hasIncomplete = false;
+
+        foreach ($journeys as $journey) {
+            $summary['scheduled_minutes'] += (int) ($journey['scheduled_minutes'] ?? $journey['scheduledMinutes'] ?? 0);
+            $summary['worked_minutes'] += (int) ($journey['worked_minutes'] ?? $journey['workedMinutes'] ?? 0);
+            $summary['absence_minutes'] += (int) ($journey['absence_minutes'] ?? $journey['absenceMinutes'] ?? 0);
+            $summary['delay_minutes'] += (int) ($journey['late_minutes'] ?? $journey['delay_minutes'] ?? $journey['delayMinutes'] ?? 0);
+            $summary['night_minutes'] += (int) ($journey['physical_night_minutes'] ?? $journey['night_shift_minutes'] ?? $journey['nightMinutes'] ?? 0);
+            $difference = (int) ($journey['daily_difference_minutes'] ?? 0);
+            $summary['positive_minutes'] += max(0, $difference);
+            $summary['negative_minutes'] += min(0, $difference);
+            $hasIncomplete = $hasIncomplete || ! empty($journey['is_incomplete'] ?? $journey['isIncomplete'] ?? false);
+        }
+
+        $occurrences = [];
+        if ($hasIncomplete) {
+            $occurrences[] = 'Registros de batida incompletos/ímpares identificados na competência';
+        }
+        if ($review === null) {
+            $occurrences[] = 'Aguardando conferência.';
+        }
+
+        return [
+            ...$summary,
+            'balance_minutes' => $summary['worked_minutes'] - $summary['scheduled_minutes'],
+            'occurrences' => $occurrences,
+            'occurrences_count' => count($occurrences),
         ];
     }
 
@@ -604,6 +613,7 @@ class MonthlyAttendanceReviewService
         bool $hasShiftsInPeriod,
         ?MonthlyAttendanceReview $review,
         bool $stale = false,
+        bool $forReport = false,
     ): array {
         $endDate = Carbon::createFromDate($year, $month, 1)->endOfMonth();
         $daysInMonth = $endDate->day;
@@ -612,6 +622,13 @@ class MonthlyAttendanceReviewService
         $workedMinutes = 0;
         $occurrences = [];
         $incompleteDaysCount = 0;
+        $reportMinutes = [
+            'absence_minutes' => 0,
+            'delay_minutes' => 0,
+            'night_minutes' => 0,
+            'positive_minutes' => 0,
+            'negative_minutes' => 0,
+        ];
 
         for ($d = 1; $d <= $daysInMonth; $d++) {
             $curDate = Carbon::createFromDate($year, $month, $d);
@@ -619,6 +636,15 @@ class MonthlyAttendanceReviewService
 
             $scheduledMinutes += $journey->scheduledMinutes;
             $workedMinutes += $journey->workedMinutes;
+
+            if ($forReport) {
+                $reportMinutes['absence_minutes'] += $journey->absenceMinutes;
+                $reportMinutes['delay_minutes'] += $journey->lateMinutes;
+                $reportMinutes['night_minutes'] += $journey->physicalNightMinutes;
+                $difference = $journey->dailyDifferenceMinutes() ?? 0;
+                $reportMinutes['positive_minutes'] += max(0, $difference);
+                $reportMinutes['negative_minutes'] += min(0, $difference);
+            }
 
             if ($journey->isIncomplete) {
                 $incompleteDaysCount++;
@@ -688,7 +714,23 @@ class MonthlyAttendanceReviewService
             'from_snapshot' => false,
             'history_unavailable' => false,
             'stale' => $stale,
+            ...($forReport ? [
+                ...$reportMinutes,
+                'shifts_count' => $batch->shiftsCountInPeriod($employee, $endDate->copy()->startOfMonth(), $endDate),
+                'treatments_count' => $batch->approvedTreatmentsCountFor($employee),
+                'schedule_modality' => $schedule?->modality?->value ?? 'Semanal',
+            ] : []),
         ];
+    }
+
+    /**
+     * Usa a mesma conferência paginada para agregar um lote do relatório aberto.
+     *
+     * @param  Collection<int, Employee>  $employees
+     */
+    public function buildLiveReportItems(Collection $employees, int $year, int $month): array
+    {
+        return $this->buildItemsForChunk($employees, $year, $month, null, false, forReport: true);
     }
 
     /**
@@ -706,6 +748,7 @@ class MonthlyAttendanceReviewService
         ?ClosedPeriod $closedPeriod,
         bool $isClosed,
         ?Collection $reviewsByEmployee = null,
+        bool $forReport = false,
     ): array {
         if ($chunk->isEmpty()) {
             return [];
@@ -780,6 +823,7 @@ class MonthlyAttendanceReviewService
                     hasShiftsInPeriod: $shiftsExistence[$emp->id] ?? false,
                     review: $review,
                     stale: $stale,
+                    forReport: $forReport,
                 );
         }
 

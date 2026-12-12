@@ -154,6 +154,13 @@ As correções se aplicam ao cálculo aberto. Não há migração, regravação 
 - No cenário em SQLite com 1.000 servidores em cinco setores, a abertura fez 4 consultas e processou zero jornadas. Seleção de setor, página seguinte e filtro Não conferidos fizeram, respectivamente, 28, 25 e 25 consultas. Cada ação processou um lote de 20 servidores.
 - PHPUnit direcionado · 69 testes aprovados e 9.949 asserções. Pint, build e `git diff --check` passaram. O Edge headless renderizou a lista com CSS compilado e nomes longos em 390 e 1.414 px, sem rolagem horizontal. A homologação dos fluxos em navegador autenticado segue pendente. Os testes Livewire cobrem busca, paginação, retorno, autorização e ações de conferência.
 
+## Etapa 04 — Relatórios da conferência mensal
+
+- A conferência individual e os relatórios já consultavam o lote mensal, mas agregavam horas em caminhos separados. O relatório aberto agora reutiliza a agregação da conferência em lotes de até 100 servidores, incluindo situação, ocorrências e ressalvas. A leitura fechada compartilha a soma do snapshot vigente, sem recalcular jornadas.
+- O acesso pela conferência abre o relatório somente sob demanda. A impressão usa o mesmo cabeçalho e as mesmas colunas para ambos os escopos. O consolidado agrupa os registros pela lotação, com subtotais e total geral. O setorial tem total próprio, e o filtro Sem Setor fica restrito ao RH/admin. A versão, o hash e a lotação congelada são preservados. O CSV mantém o leiaute e os mesmos filtros da impressão. A página `/admin/reports` fica para a etapa 08.
+- PHPUnit direcionado · 74 testes aprovados e 10.004 asserções. Os cenários verificam subtotais, escopo de exportação, paridade noturna, abono e histórico. No cenário SQLite de 10 servidores, foram 24 consultas no relatório aberto e 25 na conferência. Pint, build e `git diff --check` passaram.
+- O Edge gerou o setorial e o consolidado de teste em PDF A4 paisagem. Os testes verificaram também o CSV UTF-8 com BOM e o separador existente. Fica pendente a homologação com o RH de relatórios extensos, incluindo quebras de página e leitura dos subtotais.
+
 ## Checklist das próximas etapas
 
 - [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.

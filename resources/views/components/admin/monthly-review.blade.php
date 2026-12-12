@@ -609,10 +609,10 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                     </button>
                 </div>
             </div>
-            <a href="{{ route('admin.reports', ['year' => $year, 'month' => $month, 'sectorId' => $sectorId !== 'unassigned' ? $sectorId : '']) }}"
-                @if ($hasSelectedSector) target="_blank" rel="noopener" @endif
+            <a href="{{ route('admin.reports.pdf', ['year' => $year, 'month' => $month, 'sector_id' => ctype_digit($sectorId) ? $sectorId : null, 'unassigned' => in_array($sectorId, ['unassigned', 'none'], true) ? 1 : null]) }}"
+                target="_blank" rel="noopener"
                 class="inline-flex min-h-11 items-center rounded-lg px-2 text-sm font-semibold text-indigo-700 hover:underline dark:text-indigo-300">
-                {{ $hasSelectedSector && ctype_digit($sectorId) ? 'Relatório do setor' : 'Relatório consolidado' }}
+                {{ $hasSelectedSector ? 'Relatório do setor' : 'Relatório consolidado' }}
             </a>
         </div>
         @error('competence')

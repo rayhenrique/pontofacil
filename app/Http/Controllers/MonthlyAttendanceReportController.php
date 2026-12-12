@@ -64,6 +64,9 @@ class MonthlyAttendanceReportController extends Controller
 
         return view('reports.monthly-consolidated-print', [
             'reportData' => $reportData,
+            'groups' => $this->reportService->groupRowsBySector($reportData['rows']),
+            'sectorReport' => $filters['sector_id'] !== null || ($filters['unassigned'] ?? false),
+            'csvUrl' => route('admin.reports.csv', ['year' => $year, 'month' => $month, ...$filters]),
         ]);
     }
 
@@ -96,7 +99,7 @@ class MonthlyAttendanceReportController extends Controller
     /**
      * Valida competência e filtros das exportações.
      *
-     * @return array{year: int, month: int, filters: array{establishment_id: ?int, sector_id: ?int, employee_id: ?int}}
+     * @return array{year: int, month: int, filters: array{establishment_id: ?int, sector_id: ?int, employee_id: ?int, unassigned?: bool}}
      */
     protected function validatedReportInput(Request $request): array
     {
@@ -128,6 +131,11 @@ class MonthlyAttendanceReportController extends Controller
             }
 
             $filters[$key] = (int) $value;
+        }
+
+        if ($request->query('unassigned') !== null) {
+            abort_unless($request->query('unassigned') === '1' && $filters['sector_id'] === null, 422, 'Filtros inválidos.');
+            $filters['unassigned'] = true;
         }
 
         return ['year' => $year, 'month' => $month, 'filters' => $filters];

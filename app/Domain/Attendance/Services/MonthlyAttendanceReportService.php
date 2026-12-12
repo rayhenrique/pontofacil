@@ -4,7 +4,7 @@ namespace App\Domain\Attendance\Services;
 
 use App\Domain\Company\Services\CurrentCompany;
 use App\Domain\Company\Services\SectorScopeService;
-use App\Domain\PTRP\Services\MonthlyJourneyBatchService;
+use App\Domain\PTRP\Services\MonthlyAttendanceReviewService;
 use App\Enums\AttendanceReviewStatus;
 use App\Enums\UserRole;
 use App\Models\ClosedPeriod;
@@ -27,17 +27,17 @@ class MonthlyAttendanceReportService
      * Na competência fechada, lê ESTRITAMENTE dos snapshots congelados imutáveis.
      * Na competência aberta, realiza a apuração preliminar ao vivo, identificada como Provisória.
      *
-     * @param  array{establishment_id?: ?int, sector_id?: ?int, employee_id?: ?int}  $filters
+     * @param  array{establishment_id?: ?int, sector_id?: ?int, employee_id?: ?int, unassigned?: bool}  $filters
      */
     public function getReportData(int $year, int $month, User $actor, array $filters = []): array
     {
         $closedPeriod = ClosedPeriod::findForPeriod($year, $month);
         $isClosed = $closedPeriod && $closedPeriod->status === 'closed';
 
-        $company = CurrentCompany::get();
         $establishmentId = ! empty($filters['establishment_id']) ? (int) $filters['establishment_id'] : null;
         $sectorId = ! empty($filters['sector_id']) ? (int) $filters['sector_id'] : null;
         $employeeId = ! empty($filters['employee_id']) ? (int) $filters['employee_id'] : null;
+        $unassigned = $filters['unassigned'] ?? false;
 
         $scopeService = app(SectorScopeService::class);
 
@@ -48,6 +48,9 @@ class MonthlyAttendanceReportService
         }
 
         $scopeService->validateReportFilters($actor, $establishmentId, $sectorId, $employeeId);
+        if ($unassigned && (! $actor->isAdmin() || $sectorId !== null)) {
+            throw new AuthorizationException('Filtro Sem Setor não autorizado.');
+        }
 
         if ($isClosed) {
             return $this->resolveFromClosedSnapshots(
@@ -59,6 +62,7 @@ class MonthlyAttendanceReportService
                 sectorId: $sectorId,
                 employeeId: $employeeId,
                 managedSectorIds: $managedSectorIds,
+                unassigned: $unassigned,
             );
         }
 
@@ -70,6 +74,7 @@ class MonthlyAttendanceReportService
             sectorId: $sectorId,
             employeeId: $employeeId,
             managedSectorIds: $managedSectorIds,
+            unassigned: $unassigned,
         );
     }
 
@@ -85,11 +90,10 @@ class MonthlyAttendanceReportService
         ?int $sectorId,
         ?int $employeeId,
         ?array $managedSectorIds,
+        bool $unassigned,
     ): array {
         $company = CurrentCompany::get();
-        $scopeService = app(SectorScopeService::class);
-
-        if (! $actor->isAdmin() && ! $actor->isManager()) {
+        if ($actor->trashed() || (! $actor->isAdmin() && ! $actor->isManager())) {
             throw new AuthorizationException('Acesso não autorizado.');
         }
 
@@ -100,10 +104,11 @@ class MonthlyAttendanceReportService
 
         // Cadastros atuais apenas como reserva para snapshots legados
         // sem lotação congelada.
-        $currentSectorsByEmployee = Employee::whereIn(
-            'id',
-            $snapshots->map(fn ($snapshot) => $snapshot->employee_id)->all()
-        )->get(['id', 'sector_id'])->keyBy('id');
+        $legacyIds = $snapshots->filter(fn ($snapshot) => ! array_key_exists('sector_id', $snapshot->employee_snapshot ?? []))
+            ->pluck('employee_id');
+        $currentSectorsByEmployee = $legacyIds->isEmpty()
+            ? collect()
+            : Employee::whereIn('id', $legacyIds)->pluck('sector_id', 'id');
 
         // Conferências da competência para os snapshots.
         $reviews = $snapshots->isNotEmpty()
@@ -118,6 +123,8 @@ class MonthlyAttendanceReportService
         $rows = [];
         $totals = $this->initializeTotals();
 
+        $reviewService = app(MonthlyAttendanceReviewService::class);
+
         foreach ($snapshots as $snap) {
             $empData = $snap->employee_snapshot ?? [];
 
@@ -129,12 +136,12 @@ class MonthlyAttendanceReportService
                 ? (int) $empData['establishment_id']
                 : null;
 
-            if ($frozenSectorId === null) {
-                $frozenSectorId = $currentSectorsByEmployee->get($snap->employee_id)?->sector_id;
+            if (! array_key_exists('sector_id', $empData)) {
+                $frozenSectorId = $currentSectorsByEmployee->get($snap->employee_id);
             }
 
             // Escopo histórico explícito: sem lotação verificável, fora do alcance.
-            if (! $scopeService->canAccessHistoricalSector($actor, $frozenSectorId)) {
+            if ($managedSectorIds !== null && ! in_array($frozenSectorId, $managedSectorIds, true)) {
                 continue;
             }
 
@@ -143,6 +150,10 @@ class MonthlyAttendanceReportService
             }
 
             if ($sectorId && $frozenSectorId != $sectorId) {
+                continue;
+            }
+
+            if ($unassigned && $frozenSectorId !== null) {
                 continue;
             }
 
@@ -158,42 +169,13 @@ class MonthlyAttendanceReportService
             $journeys = $snap->journey_snapshot ?? [];
             $treatments = $snap->treatment_snapshot ?? [];
 
-            $scheduledMinutes = 0;
-            $workedMinutes = 0;
-            $absenceMinutes = 0;
-            $nightMinutes = 0;
-            $delayMinutes = 0;
-            $positiveMinutes = 0;
-            $negativeMinutes = 0;
-
-            foreach ($journeys as $j) {
-                $sched = (int) ($j['scheduled_minutes'] ?? $j['scheduledMinutes'] ?? 0);
-                $worked = (int) ($j['worked_minutes'] ?? $j['workedMinutes'] ?? 0);
-                $scheduledMinutes += $sched;
-                $workedMinutes += $worked;
-                $absenceMinutes += (int) ($j['absence_minutes'] ?? $j['absenceMinutes'] ?? 0);
-                $nightMinutes += (int) ($j['physical_night_minutes'] ?? $j['night_shift_minutes'] ?? $j['nightMinutes'] ?? 0);
-                $delayMinutes += (int) ($j['late_minutes'] ?? $j['delay_minutes'] ?? $j['delayMinutes'] ?? 0);
-
-                // Diferença classificada pelo PTRP; dias pendentes não compõem
-                // os saldos definitivos (espelha o Espelho de Ponto).
-                $dayDiff = array_key_exists('daily_difference_minutes', $j) && $j['daily_difference_minutes'] !== null
-                    ? (int) $j['daily_difference_minutes']
-                    : null;
-
-                if ($dayDiff > 0) {
-                    $positiveMinutes += $dayDiff;
-                } elseif ($dayDiff < 0) {
-                    $negativeMinutes += $dayDiff;
-                }
-            }
-
-            $diffMinutes = $workedMinutes - $scheduledMinutes;
+            $summary = $reviewService->summarizeClosedJourneys($journeys, $review);
 
             $reviewStatus = $review?->status ?? AttendanceReviewStatus::Pending;
 
             $row = [
                 'employee_id' => $snap->employee_id,
+                'sector_id' => $frozenSectorId,
                 'name' => $empData['name'] ?? 'Servidor #'.$snap->employee_id,
                 'registration_number' => $empData['registration_number'] ?? '—',
                 'cpf' => $empData['cpf'] ?? '—',
@@ -203,14 +185,7 @@ class MonthlyAttendanceReportService
                 'establishment_name' => $empData['establishment_name'] ?? 'Sede',
                 'schedule_name' => $schedData['name'] ?? 'Padrão',
                 'schedule_modality' => $schedData['modality'] ?? $schedData['type'] ?? 'Semanal',
-                'scheduled_minutes' => $scheduledMinutes,
-                'worked_minutes' => $workedMinutes,
-                'balance_minutes' => $diffMinutes,
-                'positive_minutes' => $positiveMinutes,
-                'negative_minutes' => $negativeMinutes,
-                'absence_minutes' => $absenceMinutes,
-                'delay_minutes' => $delayMinutes,
-                'night_minutes' => $nightMinutes,
+                ...$summary,
                 'shifts_count' => count($shiftsData),
                 'treatments_count' => count($treatments),
                 'review_status' => $reviewStatus,
@@ -228,7 +203,7 @@ class MonthlyAttendanceReportService
         // Servidores atuais com vestígios na competência mas sem snapshot:
         // histórico indisponível, sem inventar horas ou aprovação.
         $snapshottedIds = $snapshots->map(fn ($snapshot) => $snapshot->employee_id)->all();
-        $candidates = $this->scopedEmployeesQuery($actor, null, $sectorId, $employeeId, $managedSectorIds)
+        $candidates = $this->scopedEmployeesQuery($actor, null, $sectorId, $employeeId, $managedSectorIds, $unassigned)
             ->whereNotIn('id', $snapshottedIds ?: [0])
             ->get();
 
@@ -238,7 +213,7 @@ class MonthlyAttendanceReportService
                 $year,
                 $month
             );
-            $candidateReviews = MonthlyAttendanceReview::where('year', $year)
+            $candidateReviews = MonthlyAttendanceReview::with('reviewer')->where('year', $year)
                 ->where('month', $month)
                 ->whereIn('employee_id', array_keys($tracedIds))
                 ->get()
@@ -297,6 +272,7 @@ class MonthlyAttendanceReportService
         ?int $sectorId,
         ?int $employeeId,
         ?array $managedSectorIds,
+        bool $unassigned,
     ): Builder {
         $empQuery = Employee::with(['user', 'sector.establishment', 'workSchedule']);
 
@@ -310,6 +286,10 @@ class MonthlyAttendanceReportService
 
         if ($sectorId) {
             $empQuery->where('sector_id', $sectorId);
+        }
+
+        if ($unassigned) {
+            $empQuery->whereNull('sector_id');
         }
 
         if ($employeeId) {
@@ -395,6 +375,7 @@ class MonthlyAttendanceReportService
 
         return [
             'employee_id' => $employee->id,
+            'sector_id' => $employee->sector_id,
             'name' => $employee->user?->name ?? 'Servidor #'.$employee->id,
             'registration_number' => $employee->registration_number ?: '—',
             'cpf' => $employee->cpf ?: '—',
@@ -434,104 +415,36 @@ class MonthlyAttendanceReportService
         ?int $sectorId,
         ?int $employeeId,
         ?array $managedSectorIds,
+        bool $unassigned,
     ): array {
         $company = CurrentCompany::get();
-        $startDate = Carbon::createFromDate($year, $month, 1)->startOfMonth();
-        $endDate = $startDate->copy()->endOfMonth();
-        $daysInMonth = $endDate->day;
-
-        $employees = $this->scopedEmployeesQuery($actor, $establishmentId, $sectorId, $employeeId, $managedSectorIds)->get();
-
-        $reviews = MonthlyAttendanceReview::with('reviewer')
-            ->where('year', $year)
-            ->where('month', $month)
-            ->get()
-            ->keyBy('employee_id');
-
-        // Lote mensal compartilhado com a Conferência, processado em blocos
-        // para limitar o pico de memória sem alterar totais ou linhas.
+        $employees = $this->scopedEmployeesQuery($actor, $establishmentId, $sectorId, $employeeId, $managedSectorIds, $unassigned);
+        $reviewService = app(MonthlyAttendanceReviewService::class);
         $rows = [];
         $totals = $this->initializeTotals();
 
-        foreach ($employees->chunk(100) as $chunk) {
-            $batch = app(MonthlyJourneyBatchService::class)->forCompetence($chunk, $year, $month);
-
-            foreach ($chunk as $emp) {
-                $scheduledMinutes = 0;
-                $workedMinutes = 0;
-                $absenceMinutes = 0;
-                $nightMinutes = 0;
-                $delayMinutes = 0;
-                $positiveMinutes = 0;
-                $negativeMinutes = 0;
-
-                for ($d = 1; $d <= $daysInMonth; $d++) {
-                    $dayDate = Carbon::createFromDate($year, $month, $d);
-                    $journey = $batch->journeyFor($emp, $dayDate);
-
-                    $scheduledMinutes += $journey->scheduledMinutes;
-                    $workedMinutes += $journey->workedMinutes;
-                    $absenceMinutes += $journey->absenceMinutes;
-                    $nightMinutes += $journey->physicalNightMinutes;
-                    $delayMinutes += $journey->lateMinutes;
-
-                    // Diferença classificada pelo PTRP; dias pendentes ou futuros
-                    // não compõem os saldos definitivos (espelha o Espelho de Ponto).
-                    $dayDiff = $journey->dailyDifferenceMinutes();
-
-                    if ($dayDiff > 0) {
-                        $positiveMinutes += $dayDiff;
-                    } elseif ($dayDiff < 0) {
-                        $negativeMinutes += $dayDiff;
-                    }
-                }
-
-                $diffMinutes = $workedMinutes - $scheduledMinutes;
-
-                // Plantões e tratamentos (contados sobre o lote pré-carregado)
-                $shiftsCount = $batch->shiftsCountInPeriod($emp, $startDate, $endDate);
-                $treatmentsCount = $batch->approvedTreatmentsCountFor($emp);
-
-                $review = $reviews->get($emp->id);
-                $reviewStatus = $review?->status ?? AttendanceReviewStatus::Pending;
-
-                $schedule = $batch->scheduleFor($emp, $endDate) ?? $emp->workSchedule;
-
+        $employees->chunkById(100, function ($chunk) use ($reviewService, $year, $month, &$rows, &$totals): void {
+            $employeesById = $chunk->keyBy('id');
+            foreach ($reviewService->buildLiveReportItems($chunk, $year, $month) as $item) {
+                $employee = $employeesById->get($item['employee_id']);
+                $status = $item['status'];
                 $row = [
-                    'employee_id' => $emp->id,
-                    'name' => $emp->user?->name ?? 'Servidor #'.$emp->id,
-                    'registration_number' => $emp->registration_number ?: '—',
-                    'cpf' => $emp->cpf ?: '—',
-                    'legal_regime' => $emp->legal_regime?->value ?? 'CLT',
-                    'job_title' => $emp->job_title ?: 'Não informado',
-                    'department' => $emp->sector?->name ?? 'Geral',
-                    'establishment_name' => $emp->sector?->establishment?->name ?? 'Sede',
-                    'schedule_name' => $schedule?->name ?? 'Sem escala',
-                    'schedule_modality' => $schedule?->modality?->value ?? 'Semanal',
-                    'scheduled_minutes' => $scheduledMinutes,
-                    'worked_minutes' => $workedMinutes,
-                    'balance_minutes' => $diffMinutes,
-                    'positive_minutes' => $positiveMinutes,
-                    'negative_minutes' => $negativeMinutes,
-                    'absence_minutes' => $absenceMinutes,
-                    'delay_minutes' => $delayMinutes,
-                    'night_minutes' => $nightMinutes,
-                    'shifts_count' => $shiftsCount,
-                    'treatments_count' => $treatmentsCount,
-                    'review_status' => $reviewStatus,
-                    'review_status_label' => $reviewStatus->label(),
-                    'reservation_notes' => $review?->reservation_notes,
-                    'reviewed_by_name' => $review?->reviewer?->name,
-                    'reviewed_at' => $review?->reviewed_at,
+                    ...$item,
+                    'sector_id' => $employee->sector_id,
+                    'cpf' => $item['cpf'] ?: '—',
+                    'registration_number' => $item['registration_number'] ?: '—',
+                    'legal_regime' => $employee->legal_regime?->value ?? 'CLT',
+                    'job_title' => $item['job_title'] ?: 'Não informado',
+                    'department' => $employee->sector?->name ?? 'Geral',
+                    'establishment_name' => $employee->sector?->establishment?->name ?? 'Sede',
+                    'review_status' => $status,
+                    'review_status_label' => $item['stale'] ? 'Conferência desatualizada' : $status->label(),
                 ];
 
                 $rows[] = $row;
                 $this->accumulateTotals($totals, $row);
             }
-
-            unset($batch);
-        }
-
+        });
         usort($rows, fn ($a, $b) => strcasecmp($a['name'], $b['name']));
 
         return [
@@ -635,6 +548,24 @@ class MonthlyAttendanceReportService
         }
 
         return $csv;
+    }
+
+    /** @param array<array<string, mixed>> $rows */
+    public function groupRowsBySector(array $rows): array
+    {
+        $groups = [];
+        foreach ($rows as $row) {
+            $sectorId = $row['sector_id'];
+            $name = $sectorId === null && $row['department'] === 'Geral' ? 'Sem Setor' : $row['department'];
+            $key = $sectorId === null ? 'without-id:'.$name : 'sector:'.$sectorId;
+            $groups[$key] ??= ['name' => $name, 'rows' => [], 'totals' => $this->initializeTotals()];
+            $groups[$key]['rows'][] = $row;
+            $this->accumulateTotals($groups[$key]['totals'], $row);
+        }
+
+        uasort($groups, fn (array $left, array $right) => strcasecmp($left['name'], $right['name']));
+
+        return $groups;
     }
 
     /**

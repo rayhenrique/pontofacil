@@ -597,7 +597,7 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->assertHasNoErrors('competence')
             ->assertSet('year', 2025)
             ->assertSet('month', 9)
-            ->assertSee(route('admin.reports', ['year' => 2025, 'month' => 9, 'sectorId' => '']));
+            ->assertSee(route('admin.reports.pdf', ['year' => 2025, 'month' => 9]));
     }
 
     /**
@@ -694,7 +694,7 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->set('search', 'MAT-ESP-777')
             ->assertSee('Valdemar Ocorrencia Especial')
             ->assertSee('1 ocorrência')
-            ->assertSee(route('admin.reports', ['year' => 2026, 'month' => 10, 'sectorId' => $this->sectorA->id]))
+            ->assertSee(route('admin.reports.pdf', ['year' => 2026, 'month' => 10, 'sector_id' => $this->sectorA->id]))
             ->call('backToSectors')
             ->call('selectSector', (string) $this->sectorA->id)
             ->assertSet('search', 'MAT-ESP-777')

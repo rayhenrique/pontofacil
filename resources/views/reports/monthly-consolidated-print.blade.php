@@ -3,7 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{{ $reportData['report_type_title'] }} — {{ sprintf('%02d/%04d', $reportData['month'], $reportData['year']) }}</title>
+    @php
+        $title = $sectorReport ? 'RELATÓRIO SETORIAL DE FREQUÊNCIA' : $reportData['report_type_title'];
+        $competence = sprintf('%02d/%04d', $reportData['month'], $reportData['year']);
+    @endphp
+    <title>{{ $title }} — {{ $competence }}</title>
     <style>
         @page {
             size: A4 landscape;
@@ -115,6 +119,10 @@
             font-weight: bold;
             border-top: 2px solid #9ca3af;
         }
+        .sector-heading { break-after: avoid; }
+        .sector-heading th { background: #e0e7ff; }
+        tbody tr { break-inside: avoid; }
+        tfoot { display: table-row-group; }
         .signatures {
             margin-top: 20px;
             display: flex;
@@ -156,7 +164,10 @@
 <body>
     <div class="no-print">
         <span><strong>Documento pronto para impressão/salvamento em PDF</strong> (Configuração recomendada: Paisagem A4).</span>
-        <button class="btn-print" onclick="window.print()">Imprimir / Salvar como PDF</button>
+        <div>
+            <a href="{{ $csvUrl }}">Baixar CSV</a>
+            <button class="btn-print" onclick="window.print()">Imprimir / Salvar como PDF</button>
+        </div>
     </div>
 
     @if ($reportData['is_provisional'])
@@ -169,7 +180,7 @@
         <div class="header-top">
             <div>
                 <div class="company-title">{{ $reportData['company_name'] }}</div>
-                <div class="doc-title">{{ $reportData['report_type_title'] }} — COMPETÊNCIA {{ sprintf('%02d/%04d', $reportData['month'], $reportData['year']) }}</div>
+                <div class="doc-title">{{ $title }}</div>
                 <div style="font-size: 7.5pt; color: #6b7280; margin-top: 2px;">
                     CNPJ: {{ $reportData['company_cnpj'] ?: 'NÃO INFORMADO' }} • Módulo PTRP Frequência
                 </div>
@@ -186,7 +197,7 @@
     </div>
 
     <div class="meta-grid">
-        <div class="meta-item"><strong>Competência:</strong> {{ sprintf('%02d/%04d', $reportData['month'], $reportData['year']) }}</div>
+        <div class="meta-item"><strong>Competência:</strong> {{ $competence }}</div>
         <div class="meta-item"><strong>Total Servidores:</strong> {{ $reportData['totals']['total_employees'] }}</div>
         <div class="meta-item">
             <strong>Status Mês:</strong> {{ $reportData['is_closed'] ? 'Fechado (Congelado)' : 'Aberto (Em apuração)' }}
@@ -221,13 +232,17 @@
                 <th class="text-right" style="width: 5%;">Atrasos</th>
                 <th class="text-right" style="width: 5%;">Noturno</th>
                 <th class="text-center" style="width: 4%;">Plantões</th>
-                <th class="text-center" style="width: 8%;">Conferência</th>
+                <th style="width: 9%;">Conferência / Ocorrências</th>
                 <th style="width: 15%;">Ressalvas da Chefia / RH</th>
             </tr>
         </thead>
-        <tbody>
-            @php $count = 1; @endphp
-            @forelse ($reportData['rows'] as $r)
+        @php $count = 1; @endphp
+            @forelse ($groups as $group)
+                <tbody>
+                <tr class="sector-heading">
+                    <th scope="rowgroup" colspan="13">{{ $group['name'] }}</th>
+                </tr>
+                @foreach ($group['rows'] as $r)
                 <tr>
                     <td class="text-center">{{ $count++ }}</td>
                     <td>
@@ -259,40 +274,33 @@
                     <td class="text-center">{{ $r['shifts_count'] ?: '—' }}</td>
                     <td class="text-center">
                         <span style="font-size: 6.5pt; font-weight: bold;">{{ $r['review_status_label'] }}</span>
+                        @if (! empty($r['occurrences']))
+                            <ul style="margin: 3px 0 0; padding-left: 10px; text-align: left;">
+                                @foreach ($r['occurrences'] as $occurrence)
+                                    <li>{{ $occurrence }}</li>
+                                @endforeach
+                            </ul>
+                        @endif
                     </td>
                     <td style="font-size: 6.5pt; color: #374151;">
                         {{ $r['reservation_notes'] ?: '—' }}
                     </td>
                 </tr>
+                @endforeach
+                @unless ($sectorReport)
+                    @include('reports.monthly-frequency-totals', ['t' => $group['totals'], 'totalsLabel' => 'Subtotal — '.$group['name']])
+                @endunless
+                </tbody>
             @empty
+                <tbody>
                 <tr>
                     <td colspan="13" class="text-center" style="padding: 15px;">Nenhum registro localizado para os filtros informados.</td>
                 </tr>
+                </tbody>
             @endforelse
-        </tbody>
         <tfoot>
             @php $t = $reportData['totals']; @endphp
-            <tr class="tfoot-row font-mono">
-                <td colspan="4" class="text-right font-bold" style="font-family: inherit;">TOTAIS GERAIS:</td>
-                <td class="text-right font-bold">{{ sprintf('%02d:%02d', intdiv($t['scheduled_minutes'], 60), $t['scheduled_minutes'] % 60) }}</td>
-                <td class="text-right font-bold">{{ sprintf('%02d:%02d', intdiv($t['worked_minutes'], 60), $t['worked_minutes'] % 60) }}</td>
-                <td class="text-right font-bold">
-                    @if ($t['balance_minutes'] > 0)
-                        <span class="text-positive">+{{ sprintf('%02d:%02d', intdiv($t['balance_minutes'], 60), $t['balance_minutes'] % 60) }}</span>
-                    @elseif ($t['balance_minutes'] < 0)
-                        <span class="text-negative">-{{ sprintf('%02d:%02d', intdiv(abs($t['balance_minutes']), 60), abs($t['balance_minutes']) % 60) }}</span>
-                    @else
-                        00:00
-                    @endif
-                </td>
-                <td class="text-right font-bold">{{ sprintf('%02d:%02d', intdiv($t['absence_minutes'], 60), $t['absence_minutes'] % 60) }}</td>
-                <td class="text-right font-bold">{{ sprintf('%02d:%02d', intdiv($t['delay_minutes'], 60), $t['delay_minutes'] % 60) }}</td>
-                <td class="text-right font-bold">{{ sprintf('%02d:%02d', intdiv($t['night_minutes'], 60), $t['night_minutes'] % 60) }}</td>
-                <td class="text-center font-bold">{{ $t['shifts_count'] }}</td>
-                <td colspan="2" class="text-center" style="font-family: inherit; font-size: 6.5pt;">
-                    {{ $t['reviewed_count'] }} Conferidos • {{ $t['with_reservation_count'] }} com Ressalva
-                </td>
-            </tr>
+            @include('reports.monthly-frequency-totals', ['t' => $t, 'totalsLabel' => $sectorReport ? 'TOTAL DO SETOR' : 'TOTAIS GERAIS'])
         </tfoot>
     </table>
 

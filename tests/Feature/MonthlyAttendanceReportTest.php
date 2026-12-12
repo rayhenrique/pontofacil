@@ -397,6 +397,58 @@ class MonthlyAttendanceReportTest extends TestCase
         $this->assertEquals('Encaminhado ao setor de folha salarial via memorando 102/2026.', $log->dispatch_notes);
     }
 
+    public function test_impressao_setorial_e_consolidada_compartilham_linhas_e_totais(): void
+    {
+        $saude = $this->createEmployee('Servidor Saúde', $this->sectorSaude, $this->standardSchedule);
+        $obras = $this->createEmployee('Servidor Obras', $this->sectorObras, $this->standardSchedule);
+        $this->registerPunch($saude, Carbon::parse('2026-10-05 08:00'), 'in');
+        $this->registerPunch($saude, Carbon::parse('2026-10-05 12:00'), 'out');
+        $this->registerPunch($obras, Carbon::parse('2026-10-05 08:00'), 'in');
+
+        $period = ['year' => 2026, 'month' => 10];
+        $consolidated = $this->actingAs($this->adminUser)->get(route('admin.reports.pdf', $period));
+        $sector = $this->get(route('admin.reports.pdf', $period + ['sector_id' => $this->sectorSaude->id]));
+
+        $consolidated->assertOk()
+            ->assertSee('Subtotal — Saúde e Vigilância')
+            ->assertSee('Subtotal — Obras e Serviços Públicos')
+            ->assertSee('TOTAIS GERAIS')
+            ->assertSee('1 dia(s) com marcações incompletas ou ímpares');
+        $sector->assertOk()
+            ->assertSee('10/2026')
+            ->assertSee('TOTAL DO SETOR')
+            ->assertDontSee('Servidor Obras')
+            ->assertSee(route('admin.reports.csv', $period + ['sector_id' => $this->sectorSaude->id]));
+
+        $groups = collect($consolidated->viewData('groups'));
+        $saudeGroup = $groups->firstWhere('name', $this->sectorSaude->name);
+        $this->assertSame($saudeGroup['totals'], $sector->viewData('reportData')['totals']);
+        $this->assertSame(240, $groups->sum('totals.worked_minutes'));
+        $this->assertSame(240, $consolidated->viewData('reportData')['totals']['worked_minutes']);
+        $this->assertSame(2, $groups->sum('totals.total_employees'));
+    }
+
+    public function test_exportacoes_respeitam_escopo_inclusive_sem_setor(): void
+    {
+        $employee = $this->createEmployee('Servidor sem lotação', $this->sectorSaude, $this->standardSchedule);
+        $employee->update(['sector_id' => null]);
+        $this->createEmployee('Servidor lotado', $this->sectorObras, $this->standardSchedule);
+        $period = ['year' => 2026, 'month' => 10];
+
+        foreach (['admin.reports.pdf', 'admin.reports.csv'] as $route) {
+            $this->actingAs($this->managerSaude)
+                ->get(route($route, $period + ['sector_id' => $this->sectorObras->id]))
+                ->assertForbidden();
+            $this->get(route($route, $period + ['unassigned' => 1]))->assertForbidden();
+        }
+
+        $this->actingAs($this->adminUser)
+            ->get(route('admin.reports.pdf', $period + ['unassigned' => 1]))
+            ->assertSee('Sem Setor')
+            ->assertSee('Servidor sem lotação')
+            ->assertDontSee('Servidor lotado');
+    }
+
     /**
      * 9. Componente Livewire /admin/reports renderiza com filtros, totais e histórico.
      */
