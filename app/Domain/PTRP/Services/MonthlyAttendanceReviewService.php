@@ -362,24 +362,29 @@ class MonthlyAttendanceReviewService
             ];
         }
 
-        // Quando o filtro exige distinguir entre 'pending' (sem ocorrências) e 'with_occurrences'
-        // na competência aberta, a consulta SQL já restringiu apenas aos não conferidos do setor.
-        $unreviewedEmployees = $query->get();
-        $matchingItems = [];
-
-        foreach ($unreviewedEmployees->chunk(50) as $chunk) {
-            $chunkItems = $this->buildItemsForChunk($chunk, $year, $month, $closedPeriod, false);
-            foreach ($chunkItems as $item) {
-                if ($item['status']->value === $statusFilter) {
-                    $matchingItems[] = $item;
+        // A contagem exata percorre os candidatos não conferidos na mesma ordem da página.
+        // Só a página resultante precisa dos totais e das mensagens de cada servidor.
+        $matchingIds = [];
+        foreach ($query->lazyByIdDesc(100, 'employees.id', 'id')->chunk(100) as $chunk) {
+            $employees = $chunk->collect();
+            foreach ($this->classifyOpenEmployees($employees, $year, $month) as $id => $status) {
+                if ($status->value === $statusFilter) {
+                    $matchingIds[] = $id;
                 }
             }
         }
 
-        $totalFiltered = count($matchingItems);
+        $totalFiltered = count($matchingIds);
         $totalPages = max(1, (int) ceil($totalFiltered / $perPage));
         $currentPage = min($page, $totalPages);
-        $pagedItems = array_slice($matchingItems, ($currentPage - 1) * $perPage, $perPage);
+        $pageIds = array_slice($matchingIds, ($currentPage - 1) * $perPage, $perPage);
+        $pagedItems = $pageIds === [] ? [] : $this->buildItemsForChunk(
+            (clone $query)->whereIntegerInRaw('employees.id', $pageIds)->get(),
+            $year,
+            $month,
+            $closedPeriod,
+            false,
+        );
 
         return [
             'year' => $year,
@@ -655,8 +660,7 @@ class MonthlyAttendanceReviewService
         }
 
         // 1. Ausência total de escala ou plantões no período
-        $hasNoScheduleAssigned = ($batch->scheduleFor($employee, $endDate) === null)
-            && ! $hasShiftsInPeriod;
+        $hasNoScheduleAssigned = $this->hasNoScheduleOrShifts($batch, $employee, $endDate, $hasShiftsInPeriod);
 
         if ($hasNoScheduleAssigned) {
             $occurrences[] = 'Servidor sem escala de trabalho ou plantões atribuídos na competência';
@@ -769,7 +773,6 @@ class MonthlyAttendanceReviewService
 
         $batch = null;
         $pendingCounts = [];
-        $shiftsExistence = [];
         $snapshotsByEmployee = collect();
 
         if ($isClosed && $closedPeriod !== null) {
@@ -780,29 +783,7 @@ class MonthlyAttendanceReviewService
         } else {
             $batch = app(MonthlyJourneyBatchService::class)->forCompetence($chunk, $year, $month);
 
-            $pendingEvents = TreatmentEvent::where('status', TreatmentEventStatus::Pending)
-                ->whereBetween('effective_at', [$startOfMonth, $endOfMonth])
-                ->where(function ($query) use ($chunkIds): void {
-                    $query->whereIn('employee_id', $chunkIds)
-                        ->orWhereIn('employment_id', $chunkIds);
-                })
-                ->get(['employee_id', 'employment_id']);
-
-            foreach ($pendingEvents as $event) {
-                foreach (array_unique(array_filter([$event->employee_id, $event->employment_id])) as $ownerId) {
-                    $pendingCounts[$ownerId] = ($pendingCounts[$ownerId] ?? 0) + 1;
-                }
-            }
-
-            $shiftOwnerIds = ShiftAssignment::whereIn('employee_id', $chunkIds)
-                ->forPeriod($startOfMonth, $endOfMonth)
-                ->distinct()
-                ->pluck('employee_id')
-                ->all();
-
-            foreach ($shiftOwnerIds as $ownerId) {
-                $shiftsExistence[$ownerId] = true;
-            }
+            $pendingCounts = $this->pendingCountsForChunk($chunkIds, $startOfMonth, $endOfMonth);
         }
 
         $items = [];
@@ -820,7 +801,7 @@ class MonthlyAttendanceReviewService
                     month: $month,
                     batch: $batch,
                     pendingTreatmentsCount: $pendingCounts[$emp->id] ?? 0,
-                    hasShiftsInPeriod: $shiftsExistence[$emp->id] ?? false,
+                    hasShiftsInPeriod: $batch->shiftsCountInPeriod($emp, $startOfMonth, $endOfMonth) > 0,
                     review: $review,
                     stale: $stale,
                     forReport: $forReport,
@@ -828,6 +809,84 @@ class MonthlyAttendanceReviewService
         }
 
         return $items;
+    }
+
+    /**
+     * @param  Collection<int, Employee>  $employees
+     * @return array<int, AttendanceReviewStatus>
+     */
+    private function classifyOpenEmployees(Collection $employees, int $year, int $month): array
+    {
+        $ids = $employees->pluck('id')->all();
+        $start = Carbon::createFromDate($year, $month, 1)->startOfMonth();
+        $end = $start->copy()->endOfMonth();
+        $reviews = MonthlyAttendanceReview::where('year', $year)->where('month', $month)
+            ->whereIn('employee_id', $ids)->get(['employee_id', 'status'])->keyBy('employee_id');
+        $pending = $this->pendingCountsForChunk($ids, $start, $end);
+        $batch = null;
+        $statuses = [];
+
+        foreach ($employees as $employee) {
+            // Uma conferência registrada prevalece sobre as ocorrências, inclusive quando desatualizada.
+            if ($review = $reviews->get($employee->id)) {
+                $statuses[$employee->id] = $review->status;
+
+                continue;
+            }
+
+            if (isset($pending[$employee->id])) {
+                $statuses[$employee->id] = AttendanceReviewStatus::WithOccurrences;
+
+                continue;
+            }
+
+            $batch ??= app(MonthlyJourneyBatchService::class)->forCompetence($employees, $year, $month);
+            $hasOccurrence = $this->hasNoScheduleOrShifts($batch, $employee, $end, $batch->shiftsCountInPeriod($employee, $start, $end) > 0);
+
+            if (! $hasOccurrence) {
+                for ($day = 1; $day <= $end->day; $day++) {
+                    $journey = $batch->journeyFor($employee, Carbon::createFromDate($year, $month, $day));
+                    if ($journey->isIncomplete || $journey->reviewReason !== null) {
+                        $hasOccurrence = true;
+
+                        break;
+                    }
+                }
+            }
+
+            $statuses[$employee->id] = $hasOccurrence ? AttendanceReviewStatus::WithOccurrences : AttendanceReviewStatus::Pending;
+        }
+
+        return $statuses;
+    }
+
+    private function hasNoScheduleOrShifts(MonthlyBatchContext $batch, Employee $employee, Carbon $end, bool $hasShifts): bool
+    {
+        return ! $hasShifts && $batch->scheduleFor($employee, $end) === null;
+    }
+
+    /**
+     * @param  list<int>  $chunkIds
+     * @return array<int, int>
+     */
+    private function pendingCountsForChunk(array $chunkIds, Carbon $startOfMonth, Carbon $endOfMonth): array
+    {
+        $pendingCounts = [];
+        $pendingEvents = TreatmentEvent::where('status', TreatmentEventStatus::Pending)
+            ->whereBetween('effective_at', [$startOfMonth, $endOfMonth])
+            ->where(function ($query) use ($chunkIds): void {
+                $query->whereIn('employee_id', $chunkIds)
+                    ->orWhereIn('employment_id', $chunkIds);
+            })
+            ->get(['employee_id', 'employment_id']);
+
+        foreach ($pendingEvents as $event) {
+            foreach (array_unique(array_filter([$event->employee_id, $event->employment_id])) as $ownerId) {
+                $pendingCounts[$ownerId] = ($pendingCounts[$ownerId] ?? 0) + 1;
+            }
+        }
+
+        return $pendingCounts;
     }
 
     /**

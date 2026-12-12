@@ -8,11 +8,12 @@ use App\Models\ClosedPeriod;
 use App\Models\Employee;
 use App\Models\Establishment;
 use App\Models\MonthlyAttendanceReportLog;
-use App\Models\Sector;
+use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\Auth;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 
@@ -23,13 +24,22 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
     public string $establishmentId = '';
     public string $sectorId = '';
     public string $employeeId = '';
+    public string $employeeSearch = '';
+
+    #[Locked]
+    public bool $reportRequested = false;
+
+    protected ?array $reportData = null;
 
     // Paginação da listagem (totais gerais sempre preservados)
     public int $page = 1;
+    #[Locked]
     public int $perPage = 20;
 
     // Modal de Encaminhamento ao Setor de Pagamento
     public bool $showDispatchModal = false;
+    public bool $showHistory = false;
+    #[Locked]
     public ?int $selectedLogId = null;
     public string $dispatchNotes = '';
 
@@ -40,6 +50,39 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         $this->establishmentId = (string) (request('establishmentId') ?? '');
         $this->sectorId = (string) (request('sectorId') ?? '');
         $this->employeeId = (string) (request('employeeId') ?? '');
+        $this->validateFilters();
+    }
+
+    public function generateReport(): void
+    {
+        $this->reportRequested = true;
+        $this->page = 1;
+    }
+
+    protected function resetPreview(): void
+    {
+        $this->page = 1;
+        $this->reportRequested = false;
+    }
+
+    public function updated(string $property): void
+    {
+        if ($property === 'employeeSearch') {
+            $this->resetPreview();
+
+            return;
+        }
+
+        if (in_array($property, ['year', 'month', 'establishmentId', 'sectorId', 'employeeId'], true)) {
+            $this->resetPreview();
+            $this->validateFilters();
+        }
+    }
+
+    protected function validateFilters(): void
+    {
+        $filters = $this->reportFilters();
+        app(SectorScopeService::class)->validateReportFilters(Auth::user(), $filters['establishment_id'], $filters['sector_id'], $filters['employee_id']);
     }
 
     public function previousMonth(): void
@@ -47,7 +90,7 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         $date = Carbon::createFromDate($this->year, $this->month, 1)->subMonth();
         $this->year = $date->year;
         $this->month = $date->month;
-        $this->page = 1;
+        $this->resetPreview();
     }
 
     public function nextMonth(): void
@@ -55,22 +98,7 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         $date = Carbon::createFromDate($this->year, $this->month, 1)->addMonth();
         $this->year = $date->year;
         $this->month = $date->month;
-        $this->page = 1;
-    }
-
-    public function updatedEstablishmentId(): void
-    {
-        $this->page = 1;
-    }
-
-    public function updatedSectorId(): void
-    {
-        $this->page = 1;
-    }
-
-    public function updatedEmployeeId(): void
-    {
-        $this->page = 1;
+        $this->resetPreview();
     }
 
     public function clearFilters(): void
@@ -78,7 +106,8 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         $this->establishmentId = '';
         $this->sectorId = '';
         $this->employeeId = '';
-        $this->page = 1;
+        $this->employeeSearch = '';
+        $this->resetPreview();
     }
 
     public function previousPage(): void
@@ -109,16 +138,11 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 
         try {
             // Se logId não foi informado, registra emissão atual e despacha
-            $reportData = $this->getReportData();
             $service = app(MonthlyAttendanceReportService::class);
 
             $log = $this->selectedLogId
                 ? MonthlyAttendanceReportLog::findOrFail($this->selectedLogId)
-                : $service->logReport($this->year, $this->month, $user, 'view', $reportData, [
-                    'establishment_id' => $this->establishmentId ?: null,
-                    'sector_id' => $this->sectorId ?: null,
-                    'employee_id' => $this->employeeId ?: null,
-                ]);
+                : $service->logReport($this->year, $this->month, $user, 'view', $this->getReportData(), $this->reportFilters());
 
             $service->recordDispatchToPayroll($log, $user, $this->dispatchNotes);
         } catch (AuthorizationException $e) {
@@ -148,16 +172,20 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         ]);
     }
 
-    public function getReportData(): array
+    protected function getReportData(): array
     {
-        $service = app(MonthlyAttendanceReportService::class);
-        $filters = [
-            'establishment_id' => ! empty($this->establishmentId) ? (int) $this->establishmentId : null,
-            'sector_id' => ! empty($this->sectorId) ? (int) $this->sectorId : null,
-            'employee_id' => ! empty($this->employeeId) ? (int) $this->employeeId : null,
-        ];
+        return $this->reportData ??= app(MonthlyAttendanceReportService::class)
+            ->getReportData($this->year, $this->month, Auth::user(), $this->reportFilters());
+    }
 
-        return $service->getReportData($this->year, $this->month, Auth::user(), $filters);
+    /** @return array{establishment_id: ?int, sector_id: ?int, employee_id: ?int} */
+    protected function reportFilters(): array
+    {
+        return [
+            'establishment_id' => $this->establishmentId !== '' ? (int) $this->establishmentId : null,
+            'sector_id' => $this->sectorId !== '' ? (int) $this->sectorId : null,
+            'employee_id' => $this->employeeId !== '' ? (int) $this->employeeId : null,
+        ];
     }
 
     public function formatMinutes(int $minutes, bool $withSign = false): string
@@ -174,46 +202,58 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 <div class="space-y-6">
     @php
         $user = Auth::user();
-        $reportData = $this->getReportData();
-        $isClosed = $reportData['is_closed'];
-        $totals = $reportData['totals'];
-        $rows = $reportData['rows'];
+        $reportData = $reportRequested && ! $showDispatchModal ? $this->getReportData() : null;
+        $isClosed = $reportData['is_closed'] ?? ClosedPeriod::isClosed($year, $month);
 
         // Carregar estabelecimentos e setores conforme permissão
         $establishments = Establishment::orderBy('name')->get();
         $sectors = app(\App\Domain\Company\Services\SectorScopeService::class)->managedSectorsQuery($user)->orderBy('name')->get();
 
-        $employeesQuery = Employee::with('user');
-        if ($user->role === UserRole::Manager) {
-            $managedIds = $sectors->pluck('id');
-            $employeesQuery->whereIn('sector_id', $managedIds);
+        $employeesQuery = Employee::with('user:id,name')
+            ->when($user->role === UserRole::Manager, fn ($query) => $query->whereIn('sector_id', $sectors->pluck('id')));
+        $employees = collect();
+        if (mb_strlen(trim($employeeSearch)) >= 2) {
+            $term = '%'.trim($employeeSearch).'%';
+            $employees = (clone $employeesQuery)
+                ->where(fn ($query) => $query->where('registration_number', 'like', $term)
+                    ->orWhereHas('user', fn ($userQuery) => $userQuery->where('name', 'like', $term)))
+                ->orderBy(User::select('name')->whereColumn('users.id', 'employees.user_id'))
+                ->orderBy('id')->limit(30)->get(['id', 'user_id']);
         }
-        $employees = $employeesQuery->get()->sortBy('user.name');
-
-        // Logs de emissão da competência (restritos ao escopo do usuário)
-        $recentLogsQuery = MonthlyAttendanceReportLog::with(['generator', 'dispatcher'])
-            ->where('year', $year)
-            ->where('month', $month);
-
-        if ($user->role === UserRole::Manager) {
-            $managedLogSectorIds = $sectors->pluck('id')->map(fn ($id) => (int) $id)->all();
-            $recentLogsQuery->where(function ($query) use ($managedLogSectorIds, $user) {
-                $query->whereIn('sector_id', $managedLogSectorIds)
-                    ->orWhere(function ($sub) use ($user) {
-                        $sub->whereNull('sector_id')->where('generated_by', $user->id);
-                    });
-            });
+        if ($employeeId !== '' && ! $employees->contains('id', (int) $employeeId)) {
+            $selectedEmployee = $employeesQuery->find((int) $employeeId, ['id', 'user_id']);
+            if ($selectedEmployee) {
+                $employees->prepend($selectedEmployee);
+            }
         }
 
-        $recentLogs = $recentLogsQuery->orderBy('id', 'desc')->take(5)->get();
+        $recentLogs = collect();
+        if ($showHistory) {
+            // Logs de emissão da competência (restritos ao escopo do usuário)
+            $recentLogsQuery = MonthlyAttendanceReportLog::with(['generator', 'dispatcher'])
+                ->where('year', $year)
+                ->where('month', $month);
 
-        $recentLogs = $recentLogs->filter(function (MonthlyAttendanceReportLog $log) use ($user) {
-            if ($user->role !== UserRole::Manager) {
-                return true;
+            if ($user->role === UserRole::Manager) {
+                $managedLogSectorIds = $sectors->pluck('id')->map(fn ($id) => (int) $id)->all();
+                $recentLogsQuery->where(function ($query) use ($managedLogSectorIds, $user) {
+                    $query->whereIn('sector_id', $managedLogSectorIds)
+                        ->orWhere(function ($sub) use ($user) {
+                            $sub->whereNull('sector_id')->where('generated_by', $user->id);
+                        });
+                });
             }
 
-            return app(SectorScopeService::class)->canAccessReportLog($user, $log);
-        })->values();
+            $recentLogs = $recentLogsQuery->orderBy('id', 'desc')->take(5)->get();
+
+            $recentLogs = $recentLogs->filter(function (MonthlyAttendanceReportLog $log) use ($user) {
+                if ($user->role !== UserRole::Manager) {
+                    return true;
+                }
+
+                return app(SectorScopeService::class)->canAccessReportLog($user, $log);
+            })->values();
+        }
 
         $downloadParams = [
             'year' => $year,
@@ -306,7 +346,9 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         </div>
 
         <!-- Aviso Único de Situação da Competência (Sem repetição provisória) -->
-        @if ($isClosed)
+        @if (! $reportData)
+            <p class="text-sm text-gray-600 dark:text-gray-300">{{ $isClosed ? 'Competência fechada' : 'Competência aberta' }}</p>
+        @elseif ($isClosed)
             <div class="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 rounded-xl p-3 text-xs text-emerald-900 dark:text-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs">
                 <div class="flex items-start gap-2.5">
                     <svg class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -377,7 +419,8 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
             <!-- Colaborador -->
             <div>
                 <label class="block text-xs font-semibold text-gray-700 dark:text-gray-300 uppercase tracking-wider mb-1">Servidor Específico</label>
-                <select wire:model.live="employeeId" class="w-full rounded-xl border-gray-300 dark:border-gray-600 dark:bg-gray-700 text-sm py-2 px-3 focus:ring-indigo-500 focus:border-indigo-500">
+                <input type="search" wire:model.live.debounce.400ms="employeeSearch" aria-label="Buscar servidor por nome ou matrícula" placeholder="Digite ao menos 2 caracteres" class="mb-1 w-full rounded-xl border-gray-300 dark:border-gray-600 dark:bg-gray-700 text-sm">
+                <select wire:model.live="employeeId" aria-label="Servidor específico" class="w-full rounded-xl border-gray-300 dark:border-gray-600 dark:bg-gray-700 text-sm py-2 px-3 focus:ring-indigo-500 focus:border-indigo-500">
                     <option value="">Todos os Servidores</option>
                     @foreach($employees as $emp)
                         <option value="{{ $emp->id }}">{{ optional($emp->user)->name ?? 'Servidor #' . $emp->id }}</option>
@@ -387,6 +430,9 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 
             <!-- Ações / Limpar Filtros -->
             <div class="flex items-end gap-2">
+                <button type="button" wire:click="generateReport" wire:loading.attr="disabled" wire:target="generateReport" class="rounded-xl bg-indigo-600 px-3.5 py-2 min-h-[44px] text-sm font-semibold text-white">
+                    {{ $reportRequested ? 'Atualizar relatório' : 'Gerar relatório' }}
+                </button>
                 @if ($hasActiveFilters)
                     <button
                         wire:click="clearFilters"
@@ -429,6 +475,11 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         </div>
     </div>
 
+    @if ($reportData)
+    @php
+        $totals = $reportData['totals'];
+        $rows = $reportData['rows'];
+    @endphp
     <!-- Cards de Totais Agregados da Competência -->
     <div class="grid grid-cols-2 md:grid-cols-6 gap-3">
         <div class="bg-white dark:bg-gray-800 p-3.5 rounded-xl border border-gray-200 dark:border-gray-700 shadow-2xs">
@@ -638,6 +689,8 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         </div>
     @endif
 
+    @endif
+
     <!-- Histórico de Emissões & Encaminhamento ao Setor de Pagamento -->
     <div class="bg-white dark:bg-gray-800 p-5 rounded-2xl border border-gray-200 dark:border-gray-700 shadow-sm space-y-4">
         <div class="flex items-center justify-between">
@@ -657,7 +710,11 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
             </button>
         </div>
 
-        @if($recentLogs->isNotEmpty())
+        @if (! $showHistory)
+            <button type="button" wire:click="$set('showHistory', true)" class="min-h-[44px] text-sm font-semibold text-indigo-700 underline dark:text-indigo-300">
+                Consultar emissões recentes
+            </button>
+        @elseif($recentLogs->isNotEmpty())
             <div class="divide-y divide-gray-100 dark:divide-gray-700 text-xs">
                 @foreach ($recentLogs as $log)
                     <div class="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">

@@ -25,6 +25,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Livewire\Livewire;
 use Tests\Support\ReviewForClose;
 use Tests\TestCase;
 
@@ -358,7 +359,11 @@ class ReportHistoryFidelityTest extends TestCase
             'labor_rule_profiles', 'work_time_settlement_policies',
         ];
         $hits = [];
-        DB::listen(function ($query) use (&$hits, $liveTables) {
+        $snapshotReads = 0;
+        DB::listen(function ($query) use (&$hits, &$snapshotReads, $liveTables) {
+            if (str_contains($query->sql, 'closed_period_employee_snapshots')) {
+                $snapshotReads++;
+            }
             foreach ($liveTables as $table) {
                 if (str_contains($query->sql, $table)) {
                     $hits[$table] = ($hits[$table] ?? 0) + 1;
@@ -366,7 +371,14 @@ class ReportHistoryFidelityTest extends TestCase
             }
         });
 
-        $this->report($this->admin);
+        $preview = Livewire::actingAs($this->admin)
+            ->withQueryParams(['year' => 2026, 'month' => 10])
+            ->test('admin.reports')
+            ->assertSee('Competência fechada');
+        $this->assertSame(0, $snapshotReads);
+
+        $preview->call('generateReport')->assertSee('SHA-256:')->assertSee($emp->user->name);
+        $this->assertGreaterThan(0, $snapshotReads);
 
         $this->assertSame([], $hits);
     }

@@ -97,123 +97,133 @@ class MonthlyAttendanceReportService
             throw new AuthorizationException('Acesso não autorizado.');
         }
 
-        // População congelada: todos os snapshots vigentes da competência,
-        // independentemente de transferências, desativação ou alterações
-        // cadastrais posteriores.
-        $snapshots = $closedPeriod->currentSnapshots()->get();
-
-        // Cadastros atuais apenas como reserva para snapshots legados
-        // sem lotação congelada.
-        $legacyIds = $snapshots->filter(fn ($snapshot) => ! array_key_exists('sector_id', $snapshot->employee_snapshot ?? []))
-            ->pluck('employee_id');
-        $currentSectorsByEmployee = $legacyIds->isEmpty()
-            ? collect()
-            : Employee::whereIn('id', $legacyIds)->pluck('sector_id', 'id');
-
-        // Conferências da competência para os snapshots.
-        $reviews = $snapshots->isNotEmpty()
-            ? MonthlyAttendanceReview::with('reviewer')
-                ->where('year', $year)
-                ->where('month', $month)
-                ->whereIn('employee_id', $snapshots->map(fn ($snapshot) => $snapshot->employee_id)->all())
-                ->get()
-                ->keyBy('employee_id')
-            : collect();
-
+        // Lotação e apuração vêm da população congelada. Consulte o cadastro atual só para snapshots legados.
+        $hasSnapshots = false;
         $rows = [];
         $totals = $this->initializeTotals();
-
         $reviewService = app(MonthlyAttendanceReviewService::class);
+        $snapshotQuery = $closedPeriod->currentSnapshots()->getQuery();
 
-        foreach ($snapshots as $snap) {
-            $empData = $snap->employee_snapshot ?? [];
+        foreach ((clone $snapshotQuery)->select(['id', 'employee_id', 'employee_snapshot'])->lazyById(100)->chunk(100) as $snapshots) {
+            $hasSnapshots = true;
+            $legacyIds = $snapshots->filter(fn ($snap) => ! array_key_exists('sector_id', $snap->employee_snapshot ?? []))->pluck('employee_id');
+            $currentSectorsByEmployee = $legacyIds->isEmpty()
+                ? collect()
+                : Employee::whereIntegerInRaw('id', $legacyIds)->pluck('sector_id', 'id');
 
-            // Lotação congelada; reserva para snapshots legados.
-            $frozenSectorId = isset($empData['sector_id']) && $empData['sector_id'] !== null
-                ? (int) $empData['sector_id']
-                : null;
-            $frozenEstablishmentId = isset($empData['establishment_id']) && $empData['establishment_id'] !== null
-                ? (int) $empData['establishment_id']
-                : null;
+            $visible = [];
+            foreach ($snapshots as $snap) {
+                $empData = $snap->employee_snapshot ?? [];
 
-            if (! array_key_exists('sector_id', $empData)) {
-                $frozenSectorId = $currentSectorsByEmployee->get($snap->employee_id);
+                // Lotação congelada; reserva para snapshots legados.
+                $frozenSectorId = isset($empData['sector_id']) && $empData['sector_id'] !== null
+                    ? (int) $empData['sector_id']
+                    : null;
+                $frozenEstablishmentId = isset($empData['establishment_id']) && $empData['establishment_id'] !== null
+                    ? (int) $empData['establishment_id']
+                    : null;
+
+                if (! array_key_exists('sector_id', $empData)) {
+                    $frozenSectorId = $currentSectorsByEmployee->get($snap->employee_id);
+                }
+
+                // Escopo histórico explícito: sem lotação verificável, fora do alcance.
+                if ($managedSectorIds !== null && ! in_array($frozenSectorId, $managedSectorIds, true)) {
+                    continue;
+                }
+
+                if ($establishmentId && $frozenEstablishmentId != $establishmentId) {
+                    continue;
+                }
+
+                if ($sectorId && $frozenSectorId != $sectorId) {
+                    continue;
+                }
+
+                if ($unassigned && $frozenSectorId !== null) {
+                    continue;
+                }
+
+                if ($employeeId && $snap->employee_id != $employeeId) {
+                    continue;
+                }
+
+                $visible[$snap->id] = $frozenSectorId;
             }
 
-            // Escopo histórico explícito: sem lotação verificável, fora do alcance.
-            if ($managedSectorIds !== null && ! in_array($frozenSectorId, $managedSectorIds, true)) {
+            if ($visible === []) {
                 continue;
             }
 
-            if ($establishmentId && $frozenEstablishmentId != $establishmentId) {
-                continue;
+            $visibleSnapshots = (clone $snapshotQuery)->whereIn('id', array_keys($visible))->orderBy('id')->get([
+                'id', 'employee_id', 'employee_snapshot', 'schedule_snapshot', 'shifts_snapshot',
+                'journey_snapshot', 'treatment_snapshot',
+            ]);
+            $reviews = MonthlyAttendanceReview::with('reviewer:id,name')
+                ->where('year', $year)->where('month', $month)
+                ->whereIntegerInRaw('employee_id', $visibleSnapshots->pluck('employee_id'))->get()->keyBy('employee_id');
+
+            foreach ($visibleSnapshots as $snap) {
+                $frozenSectorId = $visible[$snap->id];
+                $empData = $snap->employee_snapshot ?? [];
+                $review = $reviews->get($snap->employee_id);
+
+                $schedData = $snap->schedule_snapshot ?? [];
+                $shiftsData = $snap->shifts_snapshot ?? [];
+                $journeys = $snap->journey_snapshot ?? [];
+                $treatments = $snap->treatment_snapshot ?? [];
+
+                $summary = $reviewService->summarizeClosedJourneys($journeys, $review);
+
+                $reviewStatus = $review?->status ?? AttendanceReviewStatus::Pending;
+
+                $row = [
+                    'employee_id' => $snap->employee_id,
+                    'sector_id' => $frozenSectorId,
+                    'name' => $empData['name'] ?? 'Servidor #'.$snap->employee_id,
+                    'registration_number' => $empData['registration_number'] ?? '—',
+                    'cpf' => $empData['cpf'] ?? '—',
+                    'legal_regime' => $empData['legal_regime'] ?? 'CLT',
+                    'job_title' => $empData['job_title'] ?? 'Não informado',
+                    'department' => $empData['department'] ?? 'Geral',
+                    'establishment_name' => $empData['establishment_name'] ?? 'Sede',
+                    'schedule_name' => $schedData['name'] ?? 'Padrão',
+                    'schedule_modality' => $schedData['modality'] ?? $schedData['type'] ?? 'Semanal',
+                    ...$summary,
+                    'shifts_count' => count($shiftsData),
+                    'treatments_count' => count($treatments),
+                    'review_status' => $reviewStatus,
+                    'review_status_label' => $reviewStatus->label(),
+                    'reservation_notes' => $review?->reservation_notes,
+                    'reviewed_by_name' => $review?->reviewer?->name,
+                    'reviewed_at' => $review?->reviewed_at,
+                    'history_unavailable' => false,
+                ];
+
+                $rows[] = $row;
+                $this->accumulateTotals($totals, $row);
             }
-
-            if ($sectorId && $frozenSectorId != $sectorId) {
-                continue;
-            }
-
-            if ($unassigned && $frozenSectorId !== null) {
-                continue;
-            }
-
-            if ($employeeId && $snap->employee_id != $employeeId) {
-                continue;
-            }
-
-            $review = $reviews->get($snap->employee_id);
-
-            $empData = $snap->employee_snapshot ?? [];
-            $schedData = $snap->schedule_snapshot ?? [];
-            $shiftsData = $snap->shifts_snapshot ?? [];
-            $journeys = $snap->journey_snapshot ?? [];
-            $treatments = $snap->treatment_snapshot ?? [];
-
-            $summary = $reviewService->summarizeClosedJourneys($journeys, $review);
-
-            $reviewStatus = $review?->status ?? AttendanceReviewStatus::Pending;
-
-            $row = [
-                'employee_id' => $snap->employee_id,
-                'sector_id' => $frozenSectorId,
-                'name' => $empData['name'] ?? 'Servidor #'.$snap->employee_id,
-                'registration_number' => $empData['registration_number'] ?? '—',
-                'cpf' => $empData['cpf'] ?? '—',
-                'legal_regime' => $empData['legal_regime'] ?? 'CLT',
-                'job_title' => $empData['job_title'] ?? 'Não informado',
-                'department' => $empData['department'] ?? 'Geral',
-                'establishment_name' => $empData['establishment_name'] ?? 'Sede',
-                'schedule_name' => $schedData['name'] ?? 'Padrão',
-                'schedule_modality' => $schedData['modality'] ?? $schedData['type'] ?? 'Semanal',
-                ...$summary,
-                'shifts_count' => count($shiftsData),
-                'treatments_count' => count($treatments),
-                'review_status' => $reviewStatus,
-                'review_status_label' => $reviewStatus->label(),
-                'reservation_notes' => $review?->reservation_notes,
-                'reviewed_by_name' => $review?->reviewer?->name,
-                'reviewed_at' => $review?->reviewed_at,
-                'history_unavailable' => false,
-            ];
-
-            $rows[] = $row;
-            $this->accumulateTotals($totals, $row);
         }
 
         // Servidores atuais com vestígios na competência mas sem snapshot:
         // histórico indisponível, sem inventar horas ou aprovação.
-        $snapshottedIds = $snapshots->map(fn ($snapshot) => $snapshot->employee_id)->all();
         $candidates = $this->scopedEmployeesQuery($actor, null, $sectorId, $employeeId, $managedSectorIds, $unassigned)
-            ->whereNotIn('id', $snapshottedIds ?: [0])
-            ->get();
+            ->whereNotIn('id', (clone $snapshotQuery)->select('employee_id'));
 
-        if ($candidates->isNotEmpty()) {
+        // Sem snapshot, não há estabelecimento congelado para atender ao filtro.
+        $candidateChunks = $establishmentId ? [] : $candidates->lazyById(100)->chunk(100);
+        foreach ($candidateChunks as $chunk) {
+            $candidates = $chunk->collect();
             $tracedIds = $this->tracedEmployeeIds(
                 $candidates->map(fn (Employee $employee) => $employee->id)->all(),
                 $year,
                 $month
             );
-            $candidateReviews = MonthlyAttendanceReview::with('reviewer')->where('year', $year)
+            if ($tracedIds === []) {
+                continue;
+            }
+
+            $candidateReviews = MonthlyAttendanceReview::with('reviewer:id,name')->where('year', $year)
                 ->where('month', $month)
                 ->whereIn('employee_id', array_keys($tracedIds))
                 ->get()
@@ -221,12 +231,6 @@ class MonthlyAttendanceReportService
 
             foreach ($candidates as $candidate) {
                 if (! isset($tracedIds[$candidate->id])) {
-                    continue;
-                }
-
-                // Sem snapshot não há lotação congelada para confrontar
-                // filtro de estabelecimento: exclui nesses casos.
-                if ($establishmentId) {
                     continue;
                 }
 
@@ -247,7 +251,7 @@ class MonthlyAttendanceReportService
             'report_type_title' => 'RELATÓRIO MENSAL CONSOLIDADO DE FREQUÊNCIA',
             'report_badge_label' => 'DEFINITIVO / FECHADO',
             'provisional_notice' => null,
-            'history_unavailable' => $snapshots->isEmpty(),
+            'history_unavailable' => ! $hasSnapshots,
             'closed_period_id' => $closedPeriod->id,
             'closed_version' => $closedPeriod->snapshot_version,
             'closed_hash' => $closedPeriod->snapshot_hash,
@@ -274,7 +278,7 @@ class MonthlyAttendanceReportService
         ?array $managedSectorIds,
         bool $unassigned,
     ): Builder {
-        $empQuery = Employee::with(['user', 'sector.establishment', 'workSchedule']);
+        $empQuery = Employee::with(['user:id,name', 'sector.establishment', 'workSchedule']);
 
         if ($actor->role === UserRole::Manager && $managedSectorIds !== null) {
             $empQuery->whereIn('sector_id', $managedSectorIds);
@@ -475,8 +479,13 @@ class MonthlyAttendanceReportService
      */
     public function generateCsv(array $reportData): string
     {
-        $bom = "\xEF\xBB\xBF";
-        $csv = $bom;
+        return implode('', iterator_to_array($this->csvLines($reportData), false));
+    }
+
+    /** @return \Generator<int, string> */
+    public function csvLines(array $reportData): \Generator
+    {
+        yield "\xEF\xBB\xBF";
 
         // Cabeçalhos administrativos
         $headers = [
@@ -508,7 +517,7 @@ class MonthlyAttendanceReportService
             'Versão Fechamento',
         ];
 
-        $csv .= implode(';', array_map([$this, 'escapeCsvField'], $headers))."\r\n";
+        yield implode(';', array_map([$this, 'escapeCsvField'], $headers))."\r\n";
 
         $competenceStr = sprintf('%02d/%04d', $reportData['month'], $reportData['year']);
         $versionStr = $reportData['is_closed'] ? ('V'.$reportData['closed_version']) : 'PROVISÓRIO';
@@ -544,10 +553,9 @@ class MonthlyAttendanceReportService
                 $versionStr,
             ];
 
-            $csv .= implode(';', array_map([$this, 'escapeCsvField'], $row))."\r\n";
+            yield implode(';', array_map([$this, 'escapeCsvField'], $row))."\r\n";
         }
 
-        return $csv;
     }
 
     /** @param array<array<string, mixed>> $rows */

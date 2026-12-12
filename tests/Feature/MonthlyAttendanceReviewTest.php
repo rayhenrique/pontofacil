@@ -702,6 +702,31 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->assertSee('Valdemar Ocorrencia Especial');
     }
 
+    public function test_exact_occurrence_count_clamps_page_and_keeps_daily_details(): void
+    {
+        $notScheduled = $this->createEmployee('Filtro sem escala', $this->sectorA);
+        $incomplete = $this->createEmployee('Filtro com batida ímpar', $this->sectorA, $this->standardSchedule);
+        $this->registerPunch($incomplete, Carbon::parse('2026-10-01 08:00:00'), 'in');
+        $pending = $this->createEmployee('Filtro aguardando conferência', $this->sectorA, $this->standardSchedule);
+        $outside = $this->createEmployee('Filtro de outro setor', $this->sectorB);
+
+        $service = app(MonthlyAttendanceReviewService::class);
+        $first = $service->getPaginatedSectorOverview(2026, 10, $this->managerA, $this->sectorA->id,
+            'Filtro', AttendanceReviewStatus::WithOccurrences->value, 1, 1);
+        $last = $service->getPaginatedSectorOverview(2026, 10, $this->managerA, $this->sectorA->id,
+            'Filtro', AttendanceReviewStatus::WithOccurrences->value, 99, 1);
+        $waiting = $service->getPaginatedSectorOverview(2026, 10, $this->managerA, $this->sectorA->id,
+            'Filtro', AttendanceReviewStatus::Pending->value);
+
+        $this->assertSame(2, $first['total_filtered']);
+        $this->assertSame($incomplete->id, $first['items'][0]['employee_id']);
+        $this->assertNotEmpty($first['items'][0]['occurrences']);
+        $this->assertSame(2, $last['current_page']);
+        $this->assertSame($notScheduled->id, $last['items'][0]['employee_id']);
+        $this->assertSame([$pending->id], array_column($waiting['items'], 'employee_id'));
+        $this->assertNotContains($outside->id, array_column($waiting['items'], 'employee_id'));
+    }
+
     /**
      * 14. Validação global no fechamento: setor aberto 100% conferido não permite fechar se outro setor tiver pendência.
      */

@@ -27,7 +27,6 @@ class MonthlyAttendanceReportController extends Controller
         ['year' => $year, 'month' => $month, 'filters' => $filters] = $this->validatedReportInput($request);
 
         $reportData = $this->reportService->getReportData($year, $month, $user, $filters);
-        $csvContent = $this->reportService->generateCsv($reportData);
 
         // Registrar emissão no log
         $this->reportService->logReport($year, $month, $user, 'csv', $reportData, $filters);
@@ -36,7 +35,11 @@ class MonthlyAttendanceReportController extends Controller
         $filename = sprintf('%s_%04d_%02d.csv', $prefix, $year, $month);
 
         return response()->streamDownload(
-            fn () => print ($csvContent),
+            function () use ($reportData): void {
+                foreach ($this->reportService->csvLines($reportData) as $line) {
+                    echo $line;
+                }
+            },
             $filename,
             [
                 'Content-Type' => 'text/csv; charset=UTF-8',

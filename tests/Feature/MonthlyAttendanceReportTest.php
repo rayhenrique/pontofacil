@@ -22,6 +22,7 @@ use App\Models\User;
 use App\Models\WorkSchedule;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -449,6 +450,19 @@ class MonthlyAttendanceReportTest extends TestCase
             ->assertDontSee('Servidor lotado');
     }
 
+    public function test_employee_search_and_preview_preserve_manager_scope(): void
+    {
+        $authorized = $this->createEmployee('Equipe Busca Permitida', $this->sectorSaude, $this->standardSchedule);
+        $unmanaged = $this->createEmployee('Equipe Busca Restrita', $this->sectorObras, $this->standardSchedule);
+
+        Livewire::actingAs($this->managerSaude)->withQueryParams(['year' => 2026, 'month' => 10])
+            ->test('admin.reports')
+            ->set('employeeSearch', 'Equipe Busca')
+            ->assertSee($authorized->user->name)
+            ->assertDontSee($unmanaged->user->name)
+            ->set('employeeId', (string) $unmanaged->id)->assertForbidden();
+    }
+
     /**
      * 9. Componente Livewire /admin/reports renderiza com filtros, totais e histórico.
      */
@@ -458,12 +472,29 @@ class MonthlyAttendanceReportTest extends TestCase
 
         $this->actingAs($this->adminUser);
 
-        Livewire::withQueryParams(['year' => 2026, 'month' => 10])
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $queries[] = $query->sql;
+        });
+
+        $component = Livewire::withQueryParams(['year' => 2026, 'month' => 10])
             ->test('admin.reports')
             ->assertSee('Relatório Mensal Consolidado de Frequência')
-            ->assertSee('Servidor Livewire Reports')
+            ->assertDontSee('Servidor Livewire Reports')
             ->assertSee('Exportar CSV')
-            ->assertSee('Imprimir / PDF')
+            ->assertSee('Imprimir / PDF');
+
+        $component->set('employeeSearch', 'Livewire Reports')
+            ->assertSee('Servidor Livewire Reports')
+            ->set('employeeId', (string) $emp->id)
+            ->assertSet('reportRequested', false);
+        foreach ($queries as $sql) {
+            $this->assertDoesNotMatchRegularExpression('/punch_events|shift_assignments|treatment_events|closed_period_employee_snapshots/i', $sql);
+        }
+
+        $component->call('generateReport')
+            ->assertSee('Prévia Provisória — Competência em Aberto')
+            ->assertSee('Servidor Livewire Reports')
             ->call('openDispatchModal')
             ->assertSet('showDispatchModal', true)
             ->set('dispatchNotes', 'Encaminhado pelo RH em lote.')

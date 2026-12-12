@@ -232,8 +232,65 @@ As correções se aplicam ao cálculo aberto. Não há migração, regravação 
 - Edge sem interface gráfica, componente Livewire com dados sintéticos e CSS compilado, 390 e 1.440 px. Lista, vínculos, criação, edição, erro, detalhes e aprovação sem transbordamento horizontal. Mudar para Hospitalar preservou a seleção. As opções avançadas abriram no erro.
 - **Pendências** · Homologar a navegação autenticada com o RH e revisar os vínculos reais, especialmente 24×72. Validar no MySQL a concorrência de geração, aprovação, revogação, permuta e fechamento, inclusive sem linha prévia de competência. O SQLite não simula os bloqueios do InnoDB. Uma eventual restrição dos perfis implícitos CLT e federal em outros fluxos exige decisão normativa antes de alterar o resolvedor compartilhado.
 
+## Etapa 08 — Desempenho de relatórios e conferência mensal
+
+- [Relatórios](../resources/views/components/admin/reports.blade.php) abre com competência, filtros e ações. **Gerar relatório** executa a prévia. Alterar a competência ou os filtros invalida a prévia. A busca de servidor por nome ou matrícula carrega até 30 opções no escopo autorizado e mantém a seleção. Histórico de emissão é carregado sob demanda. Encaminhar um log existente não recalcula o relatório para gravar o despacho.
+- [Conferência mensal](../app/Domain/PTRP/Services/MonthlyAttendanceReviewService.php) percorre os não conferidos em lotes de até 100 na ordem original. A classificação preserva a precedência da situação registrada. Um tratamento pendente ou a ausência de escala e plantões já determina ocorrência. Nos demais casos, usa a apuração diária existente e encerra a busca na primeira ocorrência. A contagem continua exata. Só a página final recebe os detalhes e totais completos. O lote compartilhado reaproveita os plantões do período.
+- [Relatórios setoriais e consolidados](../app/Domain/Attendance/Services/MonthlyAttendanceReportService.php) mantêm os lotes da apuração aberta e a totalização compartilhada. Na competência fechada, percorrem os snapshots vigentes por lotes e só carregam as colunas de apuração completas para snapshots dentro do escopo congelado. O histórico indisponível segue o tratamento existente. A [exportação CSV](../app/Http/Controllers/MonthlyAttendanceReportController.php) escreve linhas no stream, com BOM, colunas, ordenação e registro de emissão preservados. As linhas consolidadas ainda ficam em memória para ordenação e totalização. A impressão mantém subtotais e leiaute.
+- A paginação da prévia continua lendo dados atuais e recalculando os totais gerais. O filtro exato ainda pode apurar todo o mês para os candidatos sem ocorrências. A memoização da prévia vale somente dentro da requisição. Sem mudanças de schema, motor ou documentos fiscais.
+
+### Medição comparativa
+
+MySQL 8.4.7 local em banco descartável, PHP CLI e mês aberto de outubro de 2026. RH/admin, um setor, 50% com escala administrativa, marcações fictícias para 25% do total, sem conferências registradas. Captura com `hrtime`, contador SQL, pico adicional de memória PHP e chamadas reais ao cálculo diário. CSV inclui consumo da resposta pelo teste. Valores de tempo são observações locais de uma execução por cenário, sensíveis ao aquecimento e à carga da máquina.
+
+`ms / consultas SQL / MiB / apurações diárias` em cada célula.
+
+| Servidores | Operação | Antes | Depois |
+| ---: | --- | --- | --- |
+| 100 | Abertura de `/admin/reports` | 2751 / 30 / 6,99 / 3100 | 59 / 3 / 2,24 / 0 |
+| 100 | Geração explícita da prévia | — | 2573 / 26 / 5,51 / 3100 |
+| 100 | Filtro exato Com ocorrência pendente | 2847 / 39 / 2,24 / 3100 | 1895 / 41 / 2,20 / 2170 |
+| 100 | CSV consolidado | 2571 / 24 / 4,28 / 3100 | 2660 / 23 / 4,21 / 3100 |
+| 100 | Impressão do setor | 2944 / 24 / 3,70 / 3100 | 2692 / 23 / 3,66 / 3100 |
+| 500 | Abertura de `/admin/reports` | 13809 / 110 / 8,13 / 15500 | 89 / 3 / 2,24 / 0 |
+| 500 | Geração explícita da prévia | — | 15345 / 102 / 6,65 / 15500 |
+| 500 | Filtro exato Com ocorrência pendente | 12865 / 159 / 4,58 / 15500 | 8505 / 117 / 2,22 / 8370 |
+| 500 | CSV consolidado | 12851 / 104 / 5,42 / 15500 | 14513 / 99 / 5,35 / 15500 |
+| 500 | Impressão do setor | 13075 / 104 / 4,84 / 15500 | 14103 / 99 / 4,80 / 15500 |
+| 1000 | Abertura de `/admin/reports` | 28712 / 210 / 12,11 / 31000 | 61 / 3 / 2,24 / 0 |
+| 1000 | Geração explícita da prévia | — | 27958 / 197 / 8,02 / 31000 |
+| 1000 | Filtro exato Com ocorrência pendente | 29963 / 309 / 7,51 / 31000 | 15961 / 212 / 2,23 / 16120 |
+| 1000 | CSV consolidado | 27379 / 204 / 6,80 / 31000 | 28400 / 194 / 6,73 / 31000 |
+| 1000 | Impressão do setor | 24878 / 204 / 6,25 / 31000 | 30139 / 194 / 6,25 / 31000 |
+
+A geração explícita substitui a geração que ocorria na abertura. O filtro exato apura novamente só as linhas da página para exibir os detalhes e pode exigir consultas adicionais em setores menores. Com 1.000 servidores, a apuração caiu de 31.000 para 16.120 chamadas e o pico de 7,51 para 2,23 MiB. CSV e impressão passaram de 204 para 194 consultas cada no mesmo volume. O tempo das exportações variou e a impressão com 1.000 ficou mais lenta nesta amostra. Parte da rodada de 500 coincidiu com os testes direcionados. Validar a latência com execuções repetidas e revisar quebras de página com o RH.
+
+### Etapa 08.1 — Repetição das exportações e isolamento dos testes
+
+Cinco requisições por versão, formato e volume. A medição compara a revisão `3122baf` com o diff da etapa 08 no mesmo MySQL 8.4.7 local, com MyISAM para reproduzir a medição original. Cada variante recria a mesma massa fictícia, congela a emissão em 20/10/2026 e alterna o CSV consolidado com o HTML de impressão do setor. O teste consome a resposta completa e calcula o SHA-256 dos bytes emitidos. A tabela usa a mediana das cinco medições para tempo, pico incremental de memória PHP e consultas. As rodadas menores tiveram sobreposição pontual com a investigação de isolamento. A rodada de 1.000 ocorreu sem essa sobreposição.
+
+| Servidores | Saída | Mediana do tempo (s) | Pico adicional (MiB) | Consultas SQL |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | CSV consolidado | 3,04 → 3,12 | 3,70 → 3,66 | 24 → 23 |
+| 100 | Impressão setorial | 3,31 → 3,11 | 3,70 → 3,66 | 24 → 23 |
+| 500 | CSV consolidado | 13,54 → 13,91 | 4,84 → 4,80 | 104 → 99 |
+| 500 | Impressão setorial | 13,59 → 13,26 | 4,84 → 4,80 | 104 → 99 |
+| 1000 | CSV consolidado | 26,32 → 25,57 | 6,21 → 6,17 | 204 → 194 |
+| 1000 | Impressão setorial | 26,17 → 26,09 | 6,23 → 6,23 | 204 → 194 |
+
+Os 60 corpos de resposta produziram hashes iguais entre as versões para cada combinação de volume e formato. A impressão com 1.000 servidores variou de 25,57 s a 27,08 s antes e de 25,38 s a 26,48 s depois. A mediana repetida ficou em 26,17 → 26,09 s, com redução de dez consultas. O aumento da medição inicial não se confirmou. A impressão manteve a mesma memória nesse volume. A investigação não indicou um gargalo adicional de baixo risco que justificasse alteração funcional. Fica pendente homologar as quebras de página com o RH.
+
+### Verificação
+
+- PHPUnit em SQLite em memória · 95 testes direcionados aprovados e 10.102 asserções. Suíte completa com 841 testes aprovados e 14.176 asserções em 209,4 s. Paridade mensal 14/14 (9.645 asserções).
+- Após repetir as exportações, os 95 testes relacionados passaram novamente com 10.102 asserções e paridade mensal 14/14. Pint e `git diff --check` passaram nesta rodada de validação.
+- A colisão de CNPJ no MySQL foi reproduzida. A tabela `companies` usava MyISAM, e o segundo teste encontrou a empresa do primeiro mesmo com a transação aberta pelo `RefreshDatabase`. Em banco descartável, a conexão de teste com `DB_CONNECTION=mysql` e `DB_URL` apontando para esse banco com `?engine=InnoDB` criou 37 tabelas InnoDB. Os 11 testes de histórico passaram juntos, com 45 asserções e zero empresas remanescentes. A correção foi na configuração da execução de teste.
+- Pint, build e `git diff --check` passaram. Vite avisou sobre a dependência opcional Fontaine.
+
 ## Checklist das próximas etapas
 
+- [ ] Antes da release, verificar obrigatoriamente o mecanismo de armazenamento das tabelas de produção via inventário somente leitura de `information_schema.TABLES`. Confirmar InnoDB nas tabelas que dependem de transações, rollback ou bloqueios de linha. Tratar divergências antes de liberar a release.
+- [ ] Homologar com o RH as quebras de página dos relatórios extensos.
 - [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.
 - [x] Triar as 13 falhas da baseline e corrigir as causas comprovadas que preservam as regras vigentes.
 - [x] Separar continuidade física de autorização e retirar a permissão automática de 24x72 do perfil CLT padrão.
