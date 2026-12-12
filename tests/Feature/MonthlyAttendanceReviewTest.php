@@ -454,7 +454,7 @@ class MonthlyAttendanceReviewTest extends TestCase
 
         Livewire::test('admin.monthly-review', ['year' => 2026, 'month' => 10])
             ->assertSee('Conferência Mensal de Frequência')
-            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('Setores para conferência')
             ->assertSee('Saúde e Vigilância')
             ->assertDontSee('Servidor Livewire')
             ->call('selectSector', (string) $this->sectorA->id)
@@ -494,7 +494,7 @@ class MonthlyAttendanceReviewTest extends TestCase
         $this->actingAs($this->adminUser);
 
         Livewire::test('admin.monthly-review', ['year' => 2026, 'month' => 10])
-            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('Setores para conferência')
             ->assertSee('Saúde e Vigilância')
             ->assertSee('Infraestrutura e Obras')
             ->assertDontSee('Servidor A')
@@ -554,7 +554,7 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->assertDontSee('Servidor A')
             ->call('backToSectors')
             ->assertSet('sectorId', '')
-            ->assertSee('Selecione um Setor para Conferência');
+            ->assertSee('Setores para conferência');
 
         // Segundo responsável (coManagerA) vê apenas o Setor A e NÃO vê Setor B nem "Sem Setor"
         Livewire::actingAs($coManagerA)
@@ -578,6 +578,26 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->assertSee('Você não possui setores vinculados sob sua responsabilidade');
 
         $this->assertNotNull($empUnassigned->id);
+    }
+
+    public function test_sector_search_preserves_empty_sectors_and_uses_the_selected_competence(): void
+    {
+        Livewire::actingAs($this->adminUser)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
+            ->set('sectorSearch', '  SAUDE  ')
+            ->assertSee('Saúde e Vigilância')
+            ->assertSee('0 servidores')
+            ->assertDontSee('Infraestrutura e Obras')
+            ->set('sectorSearch', 'sem correspondência')
+            ->assertSee('Nenhum setor encontrado.')
+            ->call('selectCompetence', '2025-13')
+            ->assertHasErrors('competence')
+            ->assertSet('month', 10)
+            ->call('selectCompetence', '2025-09')
+            ->assertHasNoErrors('competence')
+            ->assertSet('year', 2025)
+            ->assertSet('month', 9)
+            ->assertSee(route('admin.reports', ['year' => 2025, 'month' => 9, 'sectorId' => '']));
     }
 
     /**
@@ -795,7 +815,7 @@ class MonthlyAttendanceReviewTest extends TestCase
 
         $component = Livewire::actingAs($this->adminUser)
             ->test('admin.monthly-review', ['year' => 2026, 'month' => 10])
-            ->assertSee('Selecione um Setor para Conferência')
+            ->assertSee('Setores para conferência')
             ->assertSee('200 servidores');
 
         $this->assertSame(0, $batchCallsCount, 'Nenhum lote mensal deve ser construído na abertura inicial.');

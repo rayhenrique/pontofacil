@@ -137,6 +137,15 @@ As correções se aplicam ao cálculo aberto. Não há migração, regravação 
 - **Intermitência a acompanhar.** Antes da captura JUnit, uma execução direcionada registrou 124/125 e uma completa registrou 801/802. Em ambas faltaram três asserções. Os resumos capturados não identificaram o caso. Não foi possível confirmar uma causa comum. As repetições com relatório individual passaram sem mudanças no código ou nas expectativas.
 - `php vendor/bin/pint --dirty --format agent` e `git diff --check` passaram.
 
+## Etapa 02 — Página inicial da conferência mensal
+
+- A listagem exibe setor, quantidade de servidores e ação Conferir. A busca por nome ignora caixa e acentos e opera sobre os setores autorizados. Setores vazios e a opção Sem Setor seguem o escopo existente.
+- O campo de competência permite ir diretamente ao mês desejado e mantém a navegação para os meses adjacentes. O relatório recebe a competência e o filtro aplicável. Fechamento e reabertura têm uma seção administrativa própria e usam os mesmos modais de confirmação.
+- A abertura reutiliza a consulta agregada de setores. O teste com 1.000 servidores em cinco setores manteve o limite de menos de 15 consultas na abertura. Outro teste verifica a ausência de consultas de marcações, plantões, tratamentos e snapshots antes da seleção.
+- PHPUnit nas classes de conferência, relatório, proteção de fechamento e paridade mensal · 47 testes aprovados e 9.844 asserções. Pint, build de frontend e `git diff --check` passaram.
+- O Edge headless renderizou o componente com dados fictícios e CSS compilado em 1.414 px e 390 px, sem rolagem horizontal. O botão Conferir mediu 44 px de altura nas duas larguras. A verificação em navegador cobriu o layout renderizado, e os fluxos Livewire foram verificados pelo PHPUnit.
+- Pendente na etapa 02: validar em navegador autenticado a interação completa de busca, troca de competência e navegação entre a listagem e um setor.
+
 ## Checklist das próximas etapas
 
 - [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.

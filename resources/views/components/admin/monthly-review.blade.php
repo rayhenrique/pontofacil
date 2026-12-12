@@ -10,6 +10,7 @@ use App\Models\Employee;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Str;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Title;
 use Livewire\Attributes\Url;
@@ -30,6 +31,8 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
 
     #[Url(except: '')]
     public string $search = '';
+
+    public string $sectorSearch = '';
 
     #[Url(except: 'all')]
     public string $statusFilter = 'all';
@@ -131,6 +134,7 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
 
     public function previousMonth(): void
     {
+        $this->resetValidation('competence');
         $date = Carbon::createFromDate($this->year, $this->month, 1)->subMonth();
         $this->year = $date->year;
         $this->month = $date->month;
@@ -139,9 +143,25 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
 
     public function nextMonth(): void
     {
+        $this->resetValidation('competence');
         $date = Carbon::createFromDate($this->year, $this->month, 1)->addMonth();
         $this->year = $date->year;
         $this->month = $date->month;
+        $this->resetSelectionAndPage();
+    }
+
+    public function selectCompetence(string $competence): void
+    {
+        $this->resetValidation('competence');
+
+        if (! preg_match('/\A([1-9][0-9]{3})-(0[1-9]|1[0-2])\z/', $competence, $parts)) {
+            $this->addError('competence', 'Informe o mês e o ano no formato AAAA-MM.');
+
+            return;
+        }
+
+        $this->year = (int) $parts[1];
+        $this->month = (int) $parts[2];
         $this->resetSelectionAndPage();
     }
 
@@ -568,228 +588,98 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
         $pageOverview = $hasSelectedSector ? $this->getSectorPageOverview() : null;
     @endphp
 
-    <!-- Cabeçalho Principal e Navegação de Competência -->
-    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-white dark:bg-gray-800 p-5 rounded-xl border border-gray-200 dark:border-gray-700 shadow-sm">
-        <div class="space-y-1">
-            <div class="flex flex-wrap items-center gap-3">
-                <h1 class="text-2xl font-bold text-gray-900 dark:text-white">Conferência Mensal de Frequência</h1>
-                @if ($isClosed)
-                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
-                        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
-                        </svg>
-                        Mês Fechado (Snapshot Congelado)
-                    </span>
-                @else
-                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
-                        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>
-                        </svg>
-                        Competência Aberta para Conferência
-                    </span>
-                @endif
-            </div>
-            <p class="text-sm text-gray-500 dark:text-gray-400">
-                Homologação de escalas, conferência de batidas por setor e fechamento auditado independente do banco de horas.
-            </p>
+    <header class="space-y-4 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-5 dark:border-gray-700 dark:bg-gray-800">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <h1 class="text-xl font-bold text-gray-900 sm:text-2xl dark:text-white">Conferência Mensal de Frequência</h1>
+            <span @class([
+                'rounded-full px-2.5 py-1 text-xs font-semibold',
+                'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' => $isClosed,
+                'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' => ! $isClosed,
+            ])>{{ $isClosed ? 'Competência fechada' : 'Competência aberta' }}</span>
         </div>
 
-        <!-- Seletor de Competência & Ação Principal -->
-        <div class="flex flex-wrap items-center gap-3">
-            <div class="flex items-center bg-gray-50 dark:bg-gray-700/60 rounded-lg p-1 border border-gray-200 dark:border-gray-600">
-                <button
-                    wire:click="previousMonth"
-                    type="button"
-                    class="p-2 rounded-md hover:bg-white dark:hover:bg-gray-600 text-gray-600 dark:text-gray-300 transition"
-                    title="Mês anterior"
-                >
-                    <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
-                    </svg>
-                </button>
-                <div class="px-4 py-1 text-center">
-                    <span class="text-base font-bold text-gray-900 dark:text-white capitalize">
-                        {{ Carbon::createFromDate($year, $month, 1)->translatedFormat('F / Y') }}
-                    </span>
+        <div class="flex flex-wrap items-end gap-x-5 gap-y-3">
+            <div class="w-full max-w-xs sm:w-auto">
+                <label for="review-competence" class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">Competência</label>
+                <div class="flex items-center gap-1">
+                    <button type="button" wire:click="previousMonth" aria-label="Mês anterior" title="Mês anterior"
+                        class="size-11 shrink-0 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700">
+                        <span aria-hidden="true">‹</span>
+                    </button>
+                    <input id="review-competence" type="month" value="{{ sprintf('%04d-%02d', $year, $month) }}"
+                        wire:key="review-competence-{{ $year }}-{{ $month }}"
+                        wire:change="selectCompetence($event.target.value)" placeholder="AAAA-MM"
+                        class="min-h-11 min-w-0 flex-1 rounded-lg border border-gray-300 bg-white px-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+                    <button type="button" wire:click="nextMonth" aria-label="Próximo mês" title="Próximo mês"
+                        class="size-11 shrink-0 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700">
+                        <span aria-hidden="true">›</span>
+                    </button>
                 </div>
-                <button
-                    wire:click="nextMonth"
-                    type="button"
-                    class="p-2 rounded-md hover:bg-white dark:hover:bg-gray-600 text-gray-600 dark:text-gray-300 transition"
-                    title="Próximo mês"
-                >
-                    <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-                    </svg>
-                </button>
             </div>
-
-            <a
-                href="{{ route('admin.reports', ['year' => $year, 'month' => $month, 'sectorId' => $sectorId !== 'unassigned' ? $sectorId : '']) }}"
-                class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-sm font-semibold text-gray-700 bg-white hover:bg-gray-50 border border-gray-300 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-700 shadow-xs transition"
-                title="Visualizar ou exportar relatório consolidado de frequência desta competência"
-            >
-                <svg class="w-4 h-4 text-indigo-600 dark:text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                </svg>
-                <span>Relatório Consolidado</span>
+            <a href="{{ route('admin.reports', ['year' => $year, 'month' => $month, 'sectorId' => $sectorId !== 'unassigned' ? $sectorId : '']) }}"
+                class="inline-flex min-h-11 items-center rounded-lg px-2 text-sm font-semibold text-indigo-700 hover:underline dark:text-indigo-300">
+                Relatório consolidado
             </a>
-
-            @if ($user->isAdmin())
-                @if ($isClosed)
-                    <button
-                        wire:click="openReopenModal"
-                        type="button"
-                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800 transition"
-                    >
-                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                        </svg>
-                        Reabrir Mês (Auditado)
-                    </button>
-                @else
-                    <button
-                        wire:click="openCloseModal"
-                        type="button"
-                        class="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold shadow-sm transition bg-indigo-600 hover:bg-indigo-700 text-white focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-                    >
-                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                        </svg>
-                        Concluir conferência e fechar mês
-                    </button>
-                @endif
-            @endif
         </div>
-    </div>
+        @error('competence')
+            <p role="alert" class="text-sm text-rose-700 dark:text-rose-300">{{ $message }}</p>
+        @enderror
+    </header>
 
     @if (! $hasSelectedSector)
-        <!-- TELA INICIAL: SELEÇÃO DE SETOR (CARREGAMENTO SOB DEMANDA) -->
-        <div class="bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 p-6 shadow-sm space-y-6">
-            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-gray-100 dark:border-gray-700 pb-4">
-                <div>
-                    <h2 class="text-lg font-bold text-gray-900 dark:text-white">Selecione um Setor para Conferência</h2>
-                    <p class="text-sm text-gray-500 dark:text-gray-400">
-                        Escolha abaixo o setor que deseja auditar na competência <strong class="capitalize">{{ Carbon::createFromDate($year, $month, 1)->translatedFormat('F / Y') }}</strong>.
-                    </p>
-                </div>
-
-                @if ($availableSectors->isNotEmpty() || $showUnassignedCard)
-                    <div class="w-full sm:w-72">
-                        <label for="initial-sector-select" class="sr-only">Selecionar setor</label>
-                        <select
-                            id="initial-sector-select"
-                            wire:model.live="sectorId"
-                            class="w-full rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-white py-2.5 px-3 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 min-h-[44px]"
-                        >
-                            <option value="">Acesso rápido por setor...</option>
-                            @foreach ($availableSectors as $sec)
-                                <option value="{{ $sec->id }}">{{ $sec->name }} ({{ $sec->employees_count }})</option>
-                            @endforeach
-                            @if ($showUnassignedCard)
-                                <option value="unassigned">Sem Setor ({{ $unassignedEmployeesCount }})</option>
-                            @endif
-                        </select>
-                    </div>
+        @php
+            $sectorRows = $availableSectors->map(fn ($sector) => [
+                'id' => (string) $sector->id,
+                'name' => $sector->name,
+                'count' => $sector->employees_count,
+            ]);
+            if ($showUnassignedCard) {
+                $sectorRows->push(['id' => 'unassigned', 'name' => 'Sem Setor', 'count' => $unassignedEmployeesCount]);
+            }
+            $hasSectorRows = $sectorRows->isNotEmpty();
+            $sectorTerm = Str::lower(Str::ascii(trim($sectorSearch)));
+            if ($sectorTerm !== '') {
+                $sectorRows = $sectorRows->filter(fn (array $row) => str_contains(Str::lower(Str::ascii($row['name'])), $sectorTerm));
+            }
+        @endphp
+        <section aria-labelledby="review-sectors" class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
+            <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <h2 id="review-sectors" class="text-base font-bold text-gray-900 dark:text-white">Setores para conferência</h2>
+                @if ($hasSectorRows)
+                    <label for="review-sector-search" class="sr-only">Buscar setor</label>
+                    <input id="review-sector-search" type="search" wire:model.live.debounce.300ms="sectorSearch" placeholder="Buscar setor"
+                        class="min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm text-gray-900 sm:w-64 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
                 @endif
             </div>
-
-            @if ($availableSectors->isEmpty() && ! $showUnassignedCard)
-                <div class="py-12 px-4 text-center space-y-3">
-                    <div class="mx-auto w-12 h-12 rounded-full bg-amber-50 dark:bg-amber-900/30 flex items-center justify-center text-amber-600 dark:text-amber-400">
-                        <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
-                        </svg>
-                    </div>
-                    <h3 class="text-base font-bold text-gray-900 dark:text-white">
-                        @if ($user->isManager())
-                            Você não possui setores vinculados sob sua responsabilidade
-                        @else
-                            Nenhum setor cadastrado para conferência
-                        @endif
-                    </h3>
-                    <p class="text-sm text-gray-500 dark:text-gray-400 max-w-md mx-auto">
-                        @if ($user->isManager())
-                            Solicite ao Administrador ou RH a vinculação do seu usuário como responsável pelo(s) seu(s) setor(es) para realizar a conferência mensal.
-                        @else
-                            Cadastre setores e vincule servidores para iniciar a apuração mensal de frequência.
-                        @endif
-                    </p>
-                </div>
-            @else
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    @foreach ($availableSectors as $sec)
-                        <div
-                            wire:key="sector-card-{{ $sec->id }}"
-                            class="flex flex-col justify-between p-5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/80 hover:border-indigo-300 dark:hover:border-indigo-600 hover:shadow-md transition"
-                        >
-                            <div class="space-y-2">
-                                <div class="flex items-start justify-between gap-2">
-                                    <h3 class="text-base font-bold text-gray-900 dark:text-white leading-snug">
-                                        {{ $sec->name }}
-                                    </h3>
-                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
-                                        {{ $sec->employees_count }} {{ $sec->employees_count === 1 ? 'servidor' : 'servidores' }}
-                                    </span>
-                                </div>
-                                @if ($sec->establishment)
-                                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                                        {{ $sec->establishment->name }}
-                                    </p>
-                                @endif
-                            </div>
-
-                            <div class="pt-4 mt-4 border-t border-gray-200/70 dark:border-gray-700 flex items-center justify-end">
-                                <button
-                                    type="button"
-                                    wire:click="selectSector('{{ $sec->id }}')"
-                                    class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-xs transition min-h-[40px] cursor-pointer"
-                                >
-                                    <span>Abrir Conferência</span>
-                                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
+            @if ($hasSectorRows && $sectorRows->isNotEmpty())
+                <ul class="divide-y divide-gray-200 border-t border-gray-200 dark:divide-gray-700 dark:border-gray-700">
+                    @foreach ($sectorRows as $row)
+                        <li wire:key="review-sector-{{ $row['id'] }}"
+                            class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-2 sm:grid-cols-[minmax(0,1fr)_8rem_auto] sm:gap-x-4">
+                            <span class="min-w-0 wrap-break-word text-sm font-semibold text-gray-900 dark:text-white">{{ $row['name'] }}</span>
+                            <span class="col-start-1 row-start-2 text-sm tabular-nums text-gray-600 sm:col-start-2 sm:row-start-1 dark:text-gray-300">
+                                {{ $row['count'] }} {{ $row['count'] === 1 ? 'servidor' : 'servidores' }}
+                            </span>
+                            <button type="button" wire:click="selectSector('{{ $row['id'] }}')" wire:loading.attr="disabled" wire:target="selectSector"
+                                aria-label="Conferir {{ $row['name'] }}"
+                                class="col-start-2 row-span-2 row-start-1 min-h-11 rounded-lg bg-indigo-600 px-3 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 sm:col-start-3 sm:row-span-1">
+                                Conferir
+                            </button>
+                        </li>
                     @endforeach
-
-                    @if ($showUnassignedCard)
-                        <div
-                            wire:key="sector-card-unassigned"
-                            class="flex flex-col justify-between p-5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400 hover:shadow-md transition"
-                        >
-                            <div class="space-y-2">
-                                <div class="flex items-start justify-between gap-2">
-                                    <h3 class="text-base font-bold text-amber-900 dark:text-amber-200 leading-snug">
-                                        Sem Setor
-                                    </h3>
-                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 border border-amber-300 dark:border-amber-700 shrink-0">
-                                        {{ $unassignedEmployeesCount }} {{ $unassignedEmployeesCount === 1 ? 'servidor' : 'servidores' }}
-                                    </span>
-                                </div>
-                                <p class="text-xs text-amber-700/80 dark:text-amber-300/80">
-                                    Servidores ativos ainda não alocados em nenhum setor
-                                </p>
-                            </div>
-
-                            <div class="pt-4 mt-4 border-t border-amber-200/70 dark:border-amber-800/60 flex items-center justify-end">
-                                <button
-                                    type="button"
-                                    wire:click="selectSector('unassigned')"
-                                    class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold text-amber-900 bg-amber-200/80 hover:bg-amber-300/80 dark:bg-amber-800 dark:text-amber-100 dark:hover:bg-amber-700 transition min-h-[40px] cursor-pointer"
-                                >
-                                    <span>Abrir Conferência</span>
-                                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
+                </ul>
+            @else
+                <p role="status" class="border-t border-gray-200 px-4 py-6 text-sm text-gray-600 dark:border-gray-700 dark:text-gray-300">
+                    @if ($hasSectorRows)
+                        Nenhum setor encontrado.
+                    @elseif ($user->isManager())
+                        Você não possui setores vinculados sob sua responsabilidade.
+                    @else
+                        Nenhum setor cadastrado para conferência.
                     @endif
-                </div>
+                </p>
             @endif
-        </div>
+        </section>
     @else
         <!-- SETOR SELECIONADO: CABEÇALHO DO SETOR E BOTÃO VOLTAR -->
         @php
@@ -1231,6 +1121,16 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                 </button>
             </div>
         @endif
+    @endif
+
+    @if ($user->isAdmin())
+        <section aria-labelledby="review-closing" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 dark:border-amber-800 dark:bg-amber-950/30">
+            <h2 id="review-closing" class="text-sm font-semibold text-amber-950 dark:text-amber-100">Fechamento mensal</h2>
+            <button type="button" wire:click="{{ $isClosed ? 'openReopenModal' : 'openCloseModal' }}"
+                class="min-h-11 rounded-lg border border-amber-300 bg-white px-3 text-sm font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-gray-800 dark:text-amber-200 dark:hover:bg-amber-900">
+                {{ $isClosed ? 'Reabrir competência' : 'Fechar competência' }}
+            </button>
+        </section>
     @endif
 
     <!-- MODAL DE CONFERÊNCIA INDIVIDUAL -->
