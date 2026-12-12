@@ -616,6 +616,16 @@ class MonthlyAttendanceReviewTest extends TestCase
             ->assertForbidden();
     }
 
+    public function test_manager_cannot_open_review_details_outside_authorized_sectors(): void
+    {
+        $employee = $this->createEmployee('Servidor de outro setor', $this->sectorB, $this->standardSchedule);
+
+        Livewire::actingAs($this->managerA)
+            ->test('admin.monthly-review', ['year' => 2026, 'month' => 10, 'sectorId' => (string) $this->sectorA->id])
+            ->call('openReviewModal', $employee->id)
+            ->assertForbidden();
+    }
+
     /**
      * 13. Busca SQL por nome, CPF e matrícula, filtro por status e seleção em lote apenas da página atual.
      */
@@ -679,6 +689,17 @@ class MonthlyAttendanceReviewTest extends TestCase
         $component->set('statusFilter', AttendanceReviewStatus::WithOccurrences->value)
             ->assertSee('Valdemar Ocorrencia Especial')
             ->assertDontSee($created[0]->user->name);
+
+        $component->set('statusFilter', 'unreviewed')
+            ->set('search', 'MAT-ESP-777')
+            ->assertSee('Valdemar Ocorrencia Especial')
+            ->assertSee('1 ocorrência')
+            ->assertSee(route('admin.reports', ['year' => 2026, 'month' => 10, 'sectorId' => $this->sectorA->id]))
+            ->call('backToSectors')
+            ->call('selectSector', (string) $this->sectorA->id)
+            ->assertSet('search', 'MAT-ESP-777')
+            ->assertSet('statusFilter', 'unreviewed')
+            ->assertSee('Valdemar Ocorrencia Especial');
     }
 
     /**
@@ -844,5 +865,14 @@ class MonthlyAttendanceReviewTest extends TestCase
 
         $this->assertSame(2, $batchCallsCount);
         $this->assertSame(40, $processedEmployeesCount);
+
+        $queriesBeforeFilter = $initialQueries;
+        $component->set('statusFilter', 'unreviewed')
+            ->assertSet('page', 1)
+            ->assertSee('Página 1 de 10 (200 servidores)');
+
+        $this->assertSame(3, $batchCallsCount);
+        $this->assertSame(60, $processedEmployeesCount);
+        $this->assertLessThan(40, $initialQueries - $queriesBeforeFilter, 'O filtro deve consultar apenas a página selecionada.');
     }
 }

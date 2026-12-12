@@ -268,7 +268,18 @@ class MonthlyAttendanceReviewService
             });
         }
 
-        $query->orderBy('employees.id', 'desc');
+        if (! $isClosed && $statusFilter === 'all') {
+            $query->withExists(['monthlyAttendanceReviews as has_completed_review' => static function (Builder $reviews) use ($year, $month): void {
+                $reviews->where('year', $year)
+                    ->where('month', $month)
+                    ->whereIn('status', [
+                        AttendanceReviewStatus::Reviewed->value,
+                        AttendanceReviewStatus::ReviewedWithReservation->value,
+                    ]);
+            }])->orderBy('has_completed_review');
+        }
+
+        $query->orderByDesc('employees.id');
 
         $requiresLiveOccurrenceClassification = ! $isClosed
             && in_array($statusFilter, [
@@ -289,6 +300,7 @@ class MonthlyAttendanceReviewService
                     ->where('status', AttendanceReviewStatus::ReviewedWithReservation->value);
             });
         } elseif (in_array($statusFilter, [
+            'unreviewed',
             AttendanceReviewStatus::Pending->value,
             AttendanceReviewStatus::WithOccurrences->value,
         ], true)) {

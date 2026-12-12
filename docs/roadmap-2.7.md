@@ -146,6 +146,14 @@ As correções se aplicam ao cálculo aberto. Não há migração, regravação 
 - O Edge headless renderizou o componente com dados fictícios e CSS compilado em 1.414 px e 390 px, sem rolagem horizontal. O botão Conferir mediu 44 px de altura nas duas larguras. A verificação em navegador cobriu o layout renderizado, e os fluxos Livewire foram verificados pelo PHPUnit.
 - Pendente na etapa 02: validar em navegador autenticado a interação completa de busca, troca de competência e navegação entre a listagem e um setor.
 
+## Etapa 03 — Conferência interna por setor
+
+- A lista responsiva mostra nome, matrícula, jornada prevista e trabalhada, situação e ação. Em competência aberta, a visão geral pagina primeiro os vínculos sem conferência registrada. Dentro da página, ocorrências e conferências desatualizadas aparecem primeiro. A situação exibida vem da apuração existente da página. A competência fechada mantém o acesso ao espelho e sinaliza histórico indisponível quando falta snapshot.
+- A busca por nome, matrícula ou CPF continua no banco. O filtro Não conferidos usa a ausência de conferência registrada e calcula somente a página. Os filtros exatos Aguardando conferência e Com ocorrência pendente apuram todos os candidatos ainda não conferidos que correspondem à busca antes de paginar. Na etapa 08, medir esse custo em setores grandes com buscas amplas e avaliar alternativas que preservem a classificação exata.
+- O modal individual reúne espelho, correção de ponto, ocorrências, ressalva e confirmação. Relatório do setor e solicitações de tratamento abrem em outra aba. O retorno à lista de setores e a reentrada preservam competência e filtros.
+- No cenário em SQLite com 1.000 servidores em cinco setores, a abertura fez 4 consultas e processou zero jornadas. Seleção de setor, página seguinte e filtro Não conferidos fizeram, respectivamente, 28, 25 e 25 consultas. Cada ação processou um lote de 20 servidores.
+- PHPUnit direcionado · 69 testes aprovados e 9.949 asserções. Pint, build e `git diff --check` passaram. O Edge headless renderizou a lista com CSS compilado e nomes longos em 390 e 1.414 px, sem rolagem horizontal. A homologação dos fluxos em navegador autenticado segue pendente. Os testes Livewire cobrem busca, paginação, retorno, autorização e ações de conferência.
+
 ## Checklist das próximas etapas
 
 - [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.

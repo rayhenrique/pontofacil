@@ -5,6 +5,7 @@ use App\Domain\PTRP\Actions\CloseMonthlyPeriodAction;
 use App\Domain\PTRP\Actions\ReopenMonthlyPeriodAction;
 use App\Domain\PTRP\Actions\ReviewMonthlyAttendanceAction;
 use App\Domain\PTRP\Services\MonthlyAttendanceReviewService;
+use App\Enums\AttendanceReviewStatus;
 use App\Models\ClosedPeriod;
 use App\Models\Employee;
 use Carbon\Carbon;
@@ -114,8 +115,6 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
     public function selectSector(string $sectorId): void
     {
         $this->sectorId = trim($sectorId);
-        $this->search = '';
-        $this->statusFilter = 'all';
         $this->resetSelectionAndPage();
 
         if ($this->sectorId !== '') {
@@ -127,8 +126,6 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
     public function backToSectors(): void
     {
         $this->sectorId = '';
-        $this->search = '';
-        $this->statusFilter = 'all';
         $this->resetSelectionAndPage();
     }
 
@@ -578,14 +575,10 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
 <div class="space-y-6">
     @php
         $user = Auth::user();
-        $closedPeriod = ClosedPeriod::findForPeriod($year, $month);
-        $isClosed = $closedPeriod !== null && $closedPeriod->status === 'closed';
-        $sectorsInfo = app(MonthlyAttendanceReviewService::class)->getAvailableSectorsForReview($user);
-        $availableSectors = $sectorsInfo['sectors'];
-        $showUnassignedCard = $sectorsInfo['show_unassigned_card'];
-        $unassignedEmployeesCount = $sectorsInfo['unassigned_employees_count'];
         $hasSelectedSector = $sectorId !== '';
         $pageOverview = $hasSelectedSector ? $this->getSectorPageOverview() : null;
+        $closedPeriod = $hasSelectedSector ? $pageOverview['closed_period'] : ClosedPeriod::findForPeriod($year, $month);
+        $isClosed = $closedPeriod !== null && $closedPeriod->status === 'closed';
     @endphp
 
     <header class="space-y-4 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-5 dark:border-gray-700 dark:bg-gray-800">
@@ -617,8 +610,9 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                 </div>
             </div>
             <a href="{{ route('admin.reports', ['year' => $year, 'month' => $month, 'sectorId' => $sectorId !== 'unassigned' ? $sectorId : '']) }}"
+                @if ($hasSelectedSector) target="_blank" rel="noopener" @endif
                 class="inline-flex min-h-11 items-center rounded-lg px-2 text-sm font-semibold text-indigo-700 hover:underline dark:text-indigo-300">
-                Relatório consolidado
+                {{ $hasSelectedSector && ctype_digit($sectorId) ? 'Relatório do setor' : 'Relatório consolidado' }}
             </a>
         </div>
         @error('competence')
@@ -628,6 +622,10 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
 
     @if (! $hasSelectedSector)
         @php
+            $sectorsInfo = app(MonthlyAttendanceReviewService::class)->getAvailableSectorsForReview($user);
+            $availableSectors = $sectorsInfo['sectors'];
+            $showUnassignedCard = $sectorsInfo['show_unassigned_card'];
+            $unassignedEmployeesCount = $sectorsInfo['unassigned_employees_count'];
             $sectorRows = $availableSectors->map(fn ($sector) => [
                 'id' => (string) $sector->id,
                 'name' => $sector->name,
@@ -681,421 +679,133 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
             @endif
         </section>
     @else
-        <!-- SETOR SELECIONADO: CABEÇALHO DO SETOR E BOTÃO VOLTAR -->
         @php
             $pagedItems = collect($pageOverview['items'] ?? []);
-            $totalFiltered = (int) ($pageOverview['total_filtered'] ?? 0);
-            $totalPages = (int) ($pageOverview['total_pages'] ?? 1);
-            $currentPage = (int) ($pageOverview['current_page'] ?? 1);
+            if (! $isClosed) {
+                $pagedItems = $pagedItems->sortBy(fn (array $item) => match (true) {
+                    $item['stale'] ?? false, $item['status'] === AttendanceReviewStatus::WithOccurrences => 0,
+                    $item['status'] === AttendanceReviewStatus::Pending => 1,
+                    default => 2,
+                });
+            }
+            $totalFiltered = (int) $pageOverview['total_filtered'];
+            $totalPages = (int) $pageOverview['total_pages'];
+            $currentPage = (int) $pageOverview['current_page'];
+            $controlClass = 'min-h-11 rounded-lg border border-gray-300 bg-white px-3 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white';
+            $actionClass = 'inline-flex min-h-11 items-center justify-center rounded-lg px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950/50';
         @endphp
 
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-indigo-50/70 dark:bg-indigo-950/30 px-4 py-3 rounded-xl border border-indigo-200/80 dark:border-indigo-800/60">
-            <div class="flex items-center gap-3">
-                <button
-                    type="button"
-                    wire:click="backToSectors"
-                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-indigo-700 bg-white hover:bg-indigo-50 border border-indigo-200 dark:bg-gray-800 dark:text-indigo-300 dark:border-indigo-700 shadow-2xs transition min-h-[38px] cursor-pointer"
-                >
-                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-                    </svg>
-                    <span>Voltar aos Setores</span>
+        <section aria-labelledby="review-selected-sector" class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
+            <div class="space-y-3 border-b border-gray-200 px-4 py-4 dark:border-gray-700">
+                <button type="button" wire:click="backToSectors" class="{{ $actionClass }} -ml-3">
+                    <span aria-hidden="true" class="mr-2">←</span> Voltar aos setores
                 </button>
-                <div>
-                    <span class="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 block">Setor em Conferência</span>
-                    <h2 class="text-base font-bold text-gray-900 dark:text-white">{{ $pageOverview['sector_name'] }}</h2>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h2 id="review-selected-sector" class="min-w-0 wrap-break-word text-lg font-bold text-gray-900 dark:text-white">{{ $pageOverview['sector_name'] }}</h2>
+                    @can('manageTreatments', App\Models\User::class)
+                        @unless ($isClosed)
+                            <a href="{{ route('admin.treatment-requests') }}" target="_blank" rel="noopener" class="{{ $actionClass }}">
+                                Solicitações de tratamento
+                            </a>
+                        @endunless
+                    @endcan
                 </div>
-            </div>
-            <div wire:loading class="text-xs font-semibold text-indigo-600 dark:text-indigo-400" aria-live="polite">
-                Atualizando conferência do setor…
-            </div>
-        </div>
-
-        <!-- Cards de Resumo Operacional do Setor Selecionado -->
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div class="bg-white dark:bg-gray-800 p-4 rounded-xl border border-gray-200 dark:border-gray-700 shadow-sm">
-                <span class="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Total de Servidores</span>
-                <div class="text-2xl font-black text-gray-900 dark:text-white mt-1">{{ $pageOverview['total_employees'] }}</div>
-                <span class="text-xs text-gray-500 dark:text-gray-400">Vinculados a este setor</span>
-            </div>
-
-            <div class="bg-white dark:bg-gray-800 p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/50 shadow-sm">
-                <span class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">Conferidos / Regulares</span>
-                <div class="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1">{{ $pageOverview['reviewed_count'] }}</div>
-                <span class="text-xs text-emerald-600/70 dark:text-emerald-400/70">Aprovados sem ressalva</span>
-            </div>
-
-            <div class="bg-white dark:bg-gray-800 p-4 rounded-xl border border-blue-200 dark:border-blue-800/50 shadow-sm">
-                <span class="text-xs font-semibold text-blue-600 dark:text-blue-400 uppercase tracking-wider">Com Ressalva</span>
-                <div class="text-2xl font-black text-blue-600 dark:text-blue-400 mt-1">{{ $pageOverview['reviewed_with_reservation_count'] }}</div>
-                <span class="text-xs text-blue-600/70 dark:text-blue-400/70">Conferidos c/ justificativa</span>
-            </div>
-
-            <div class="bg-white dark:bg-gray-800 p-4 rounded-xl border border-rose-200 dark:border-rose-800/50 shadow-sm">
-                <span class="text-xs font-semibold text-rose-600 dark:text-rose-400 uppercase tracking-wider">Pendentes / Ocorrências</span>
-                <div class="text-2xl font-black text-rose-600 dark:text-rose-400 mt-1">
-                    {{ $pageOverview['pending_or_occurrences_count'] }}
-                </div>
-                <span class="text-xs text-rose-600/70 dark:text-rose-400/70">
-                    Aguardando conferência no setor
-                </span>
-            </div>
-        </div>
-
-        <!-- Barra de Filtros Compactos e Ações em Lote -->
-        <div class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200/80 dark:border-gray-700 shadow-2xs space-y-3">
-            <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div class="flex flex-wrap items-center gap-3 flex-1">
-                    <!-- Troca Rápida de Setor -->
-                    <select
-                        wire:model.live="sectorId"
-                        aria-label="Selecionar setor"
-                        class="rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 dark:text-white text-xs sm:text-sm py-2 px-3 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 min-h-[44px]"
-                    >
-                        <option value="">← Todos os Setores (Seleção)</option>
-                        @foreach ($availableSectors as $sec)
-                            <option value="{{ $sec->id }}">{{ $sec->name }} ({{ $sec->employees_count }})</option>
-                        @endforeach
-                        @if ($showUnassignedCard || $sectorId === 'unassigned')
-                            <option value="unassigned">Sem Setor ({{ $unassignedEmployeesCount }})</option>
-                        @endif
-                    </select>
-
-                    <!-- Filtro Status -->
-                    <select
-                        wire:model.live="statusFilter"
-                        aria-label="Filtrar por status"
-                        class="rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 dark:text-white text-xs sm:text-sm py-2 px-3 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 min-h-[44px]"
-                    >
-                        <option value="all">Todos os Status</option>
-                        <option value="pending">Aguardando conferência</option>
-                        <option value="with_occurrences">Com ocorrência pendente</option>
-                        <option value="reviewed">Conferido</option>
-                        <option value="reviewed_with_reservation">Conferido com ressalva</option>
-                    </select>
-
-                    <!-- Campo Busca (SQL com debounce 500ms) -->
-                    <div class="relative flex-1 min-w-[200px]">
-                        <input
-                            type="text"
-                            wire:model.live.debounce.500ms="search"
-                            placeholder="Buscar por servidor, CPF ou matrícula..."
-                            class="w-full rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 dark:text-white text-xs sm:text-sm py-2 pl-9 pr-9 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 min-h-[44px]"
-                        />
-                        <svg class="w-4 h-4 text-gray-400 absolute left-3 top-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                        </svg>
-                        @if (! empty($search))
-                            <button
-                                type="button"
-                                wire:click="$set('search', '')"
-                                class="absolute inset-y-0 right-0 pr-3 flex items-center text-gray-400 hover:text-gray-600 cursor-pointer"
-                                aria-label="Limpar busca"
-                            >
-                                <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
-                                </svg>
-                            </button>
-                        @endif
+                <div class="flex flex-wrap items-end gap-3">
+                    <div class="w-full min-w-0 sm:w-64">
+                        <label for="review-employee-search" class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">Servidor</label>
+                        <input id="review-employee-search" type="search" wire:model.live.debounce.400ms="search"
+                            placeholder="Nome, matrícula ou CPF" class="{{ $controlClass }} w-full">
                     </div>
+                    <div class="w-full min-w-0 sm:w-auto">
+                        <label for="review-employee-status" class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">Situação</label>
+                        <select id="review-employee-status" wire:model.live="statusFilter" class="{{ $controlClass }} w-full">
+                            <option value="all">Todas</option>
+                            <option value="unreviewed">Não conferidos</option>
+                            <option value="pending">Aguardando conferência</option>
+                            <option value="with_occurrences">Com ocorrência pendente</option>
+                            <option value="reviewed">Conferidos</option>
+                            <option value="reviewed_with_reservation">Conferidos com ressalva</option>
+                        </select>
+                    </div>
+                    @if ($statusFilter !== 'all' || $search !== '')
+                        <button type="button" wire:click="clearFilters" class="{{ $actionClass }}">Limpar filtros</button>
+                    @endif
                 </div>
+            </div>
 
-                <!-- Botão de Ação em Lote (restrito à página atual) -->
-                @if (! $isClosed)
-                    <div class="flex items-center gap-2">
-                        <button
-                            wire:click="openBatchModal"
-                            type="button"
-                            @disabled(empty($selectedIds))
-                            @class([
-                                'inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition min-h-[44px]',
-                                'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 cursor-pointer' => ! empty($selectedIds),
-                                'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed' => empty($selectedIds),
-                            ])
-                        >
-                            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-                            </svg>
-                            Conferir Selecionados ({{ count($selectedIds) }})
-                        </button>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 py-2 dark:border-gray-700">
+                <p class="text-sm text-gray-600 dark:text-gray-300" aria-live="polite">
+                    {{ $totalFiltered }} {{ $totalFiltered === 1 ? 'servidor' : 'servidores' }}
+                    @if ($totalFiltered !== $pageOverview['total_employees'])
+                        de {{ $pageOverview['total_employees'] }}
+                    @endif
+                </p>
+                @if (! $isClosed && $pagedItems->isNotEmpty())
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <label class="inline-flex min-h-11 items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                            <input type="checkbox" wire:model.live="selectAll" class="size-4 rounded border-gray-300 text-indigo-600">
+                            Selecionar elegíveis da página
+                        </label>
+                        <button type="button" wire:click="openBatchModal" @disabled(empty($selectedIds))
+                            class="{{ $actionClass }} disabled:opacity-50">Conferir em lote ({{ count($selectedIds) }})</button>
                     </div>
                 @endif
             </div>
 
-            @if ($statusFilter !== 'all' || ! empty($search))
-                <div class="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-gray-700 text-xs">
-                    <span class="text-gray-600 dark:text-gray-300 font-medium">
-                        Filtros ativos no setor: exibindo <strong>{{ $totalFiltered }}</strong> de {{ $pageOverview['total_employees'] }} servidores
-                    </span>
-                    <button
-                        type="button"
-                        wire:click="clearFilters"
-                        class="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-800 min-h-[36px] px-2 py-1 rounded-lg hover:bg-indigo-50 transition cursor-pointer"
-                    >
-                        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-                        Limpar filtros
-                    </button>
-                </div>
-            @endif
-        </div>
-
-        <!-- VISÃO DESKTOP: Tabela Operacional de Alta Densidade -->
-        <div class="hidden md:block bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 shadow-sm overflow-hidden">
-            <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse text-sm">
-                    <thead>
-                        <tr class="bg-gray-50 dark:bg-gray-700/50 border-b border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
-                            @if (! $isClosed)
-                                <th class="py-3 px-4 w-10 text-center">
-                                    <input
-                                        type="checkbox"
-                                        wire:model.live="selectAll"
-                                        class="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
-                                        title="Selecionar todos desta página"
-                                        aria-label="Selecionar todos desta página"
-                                    />
-                                </th>
+            <ul class="divide-y divide-gray-200 dark:divide-gray-700">
+                @forelse ($pagedItems as $item)
+                    @php
+                        $status = $item['status'];
+                        $historyUnavailable = $item['history_unavailable'] ?? false;
+                        $stale = $item['stale'] ?? false;
+                    @endphp
+                    <li wire:key="review-employee-{{ $item['employee_id'] }}"
+                        class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_9rem_minmax(0,11rem)_auto]">
+                        <div class="col-start-1 row-start-1 flex min-w-0 items-center gap-2">
+                            @if (! $isClosed && ! $item['has_unresolved_occurrences'])
+                                <input type="checkbox" wire:model.live="selectedIds" value="{{ $item['employee_id'] }}"
+                                    aria-label="Selecionar {{ $item['name'] }}" class="size-4 shrink-0 rounded border-gray-300 text-indigo-600">
                             @endif
-                            <th class="py-3 px-4">Servidor / Matrícula</th>
-                            <th class="py-3 px-4">Setor / Escala</th>
-                            <th class="py-3 px-3 text-right">Previstas</th>
-                            <th class="py-3 px-3 text-right">Trabalhadas</th>
-                            <th class="py-3 px-3 text-right">Diferença</th>
-                            <th class="py-3 px-4">Status / Ocorrências</th>
-                            <th class="py-3 px-4 text-center">Ações</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
-                        @forelse ($pagedItems as $item)
-                            @php
-                                $userId = $item['user_id'] ?? null;
-                                $status = $item['status'];
-                                $isEligibleForBatch = ! $item['is_closed'] && ! $item['has_unresolved_occurrences'];
-                            @endphp
-                            <tr wire:key="emp-row-{{ $item['employee_id'] }}" class="hover:bg-gray-50 dark:hover:bg-gray-700/30 transition">
-                                @if (! $isClosed)
-                                    <td class="py-3.5 px-4 text-center">
-                                        @if ($isEligibleForBatch)
-                                            <input
-                                                type="checkbox"
-                                                value="{{ $item['employee_id'] }}"
-                                                wire:model.live="selectedIds"
-                                                class="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
-                                            />
-                                        @else
-                                            <span class="inline-block w-4 h-4 text-gray-300 dark:text-gray-600" title="Possui ocorrências pendentes: exige conferência individual com ressalva">—</span>
-                                        @endif
-                                    </td>
+                            <div class="min-w-0 wrap-break-word">
+                                <p class="text-sm font-semibold text-gray-900 dark:text-white">{{ $item['name'] }}</p>
+                                @if ($item['registration_number'])
+                                    <p class="text-xs text-gray-500 dark:text-gray-400">{{ $item['registration_number'] }}</p>
                                 @endif
-
-                                <td class="py-3.5 px-4">
-                                    <div class="font-semibold text-gray-900 dark:text-white">{{ $item['name'] }}</div>
-                                    <div class="text-xs text-gray-500 dark:text-gray-400">
-                                        CPF: {{ $item['cpf'] }} • Matr.: {{ $item['registration_number'] ?: 'N/A' }}
-                                    </div>
-                                </td>
-
-                                <td class="py-3.5 px-4">
-                                    <div class="text-gray-900 dark:text-gray-200">{{ $item['department'] }}</div>
-                                    <div class="text-xs text-gray-500 dark:text-gray-400">
-                                        {{ $item['schedule_name'] }}
-                                    </div>
-                                </td>
-
-                                <td class="py-3.5 px-3 text-right font-mono text-gray-700 dark:text-gray-300">
-                                    {{ $this->formatHours($item['scheduled_minutes']) }}
-                                </td>
-
-                                <td class="py-3.5 px-3 text-right font-mono font-semibold text-gray-900 dark:text-white">
-                                    {{ $this->formatHours($item['worked_minutes']) }}
-                                </td>
-
-                                <td class="py-3.5 px-3 text-right font-mono font-bold">
-                                    @if ($item['balance_minutes'] > 0)
-                                        <span class="text-emerald-600 dark:text-emerald-400">{{ $this->formatMinutes($item['balance_minutes']) }}</span>
-                                    @elseif ($item['balance_minutes'] < 0)
-                                        <span class="text-rose-600 dark:text-rose-400">{{ $this->formatMinutes($item['balance_minutes']) }}</span>
-                                    @else
-                                        <span class="text-gray-500">00h00m</span>
-                                    @endif
-                                </td>
-
-                                <td class="py-3.5 px-4">
-                                    <div class="space-y-1">
-                                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold {{ $status->badgeClass() }}">
-                                            {{ $status->label() }}
-                                        </span>
-
-                                        @if ($item['occurrences_count'] > 0)
-                                            <div class="text-xs text-rose-600 dark:text-rose-400 font-medium">
-                                                {{ $item['occurrences_count'] }} ocorrência(s) registrada(s)
-                                            </div>
-                                        @endif
-
-                                        @if (! empty($item['reviewed_by_name']))
-                                            <div class="text-[11px] text-gray-400 dark:text-gray-500">
-                                                Por {{ $item['reviewed_by_name'] }} em {{ $item['reviewed_at'] ? Carbon::parse($item['reviewed_at'])->format('d/m H:i') : '—' }}
-                                            </div>
-                                        @endif
-                                    </div>
-                                </td>
-
-                                <td class="py-3.5 px-4 text-center">
-                                    <div class="flex items-center justify-center gap-2">
-                                        @if ($userId)
-                                            <a
-                                                href="{{ route('timesheet', ['userId' => $userId, 'month' => $month, 'year' => $year]) }}"
-                                                target="_blank"
-                                                class="p-1.5 text-gray-500 hover:text-indigo-600 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition"
-                                                title="Abrir Espelho de Ponto"
-                                            >
-                                                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                                                </svg>
-                                            </a>
-                                        @endif
-
-                                        @if (! $isClosed)
-                                            <button
-                                                wire:click="openPointAdjustmentModal({{ $item['employee_id'] }}, '{{ sprintf('%04d-%02d-01', $year, $month) }}')"
-                                                type="button"
-                                                class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-white hover:bg-gray-50 text-gray-700 dark:bg-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 transition"
-                                                title="Corrigir marcações deste servidor nesta competência"
-                                            >
-                                                <svg class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                                                </svg>
-                                                <span>Corrigir ponto</span>
-                                            </button>
-
-                                            <button
-                                                wire:click="openReviewModal({{ $item['employee_id'] }})"
-                                                type="button"
-                                                class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 transition"
-                                            >
-                                                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-                                                </svg>
-                                                {{ ! empty($item['stale']) ? 'Revisar novamente' : 'Conferir' }}
-                                            </button>
-                                        @endif
-                                    </div>
-                                </td>
-                            </tr>
-                        @empty
-                            <tr>
-                                <td colspan="{{ $isClosed ? 7 : 8 }}" class="py-10 text-center text-gray-500">
-                                    <p class="font-semibold text-gray-800 dark:text-gray-200">Nenhum colaborador localizado com os filtros aplicados.</p>
-                                    @if ($statusFilter !== 'all' || ! empty($search))
-                                        <button type="button" wire:click="clearFilters" class="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800 underline">
-                                            Limpar filtros para ver todos do setor
-                                        </button>
-                                    @endif
-                                </td>
-                            </tr>
-                        @endforelse
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- VISÃO MOBILE-FIRST: Cards Otimizados para Celular/Tablet -->
-        <div class="block md:hidden space-y-3">
-            @forelse ($pagedItems as $item)
-                @php
-                    $userId = $item['user_id'] ?? null;
-                    $status = $item['status'];
-                @endphp
-                <div wire:key="emp-card-{{ $item['employee_id'] }}" class="bg-white dark:bg-gray-800 p-4 rounded-xl border border-gray-200 dark:border-gray-700 shadow-sm space-y-3">
-                    <div class="flex items-start justify-between gap-2">
-                        <div>
-                            <div class="font-bold text-gray-900 dark:text-white">{{ $item['name'] }}</div>
-                            <div class="text-xs text-gray-500 dark:text-gray-400">
-                                Matr.: {{ $item['registration_number'] ?: '—' }} • {{ $item['department'] }}
                             </div>
                         </div>
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold shrink-0 {{ $status->badgeClass() }}">
-                            {{ $status->label() }}
-                        </span>
-                    </div>
-
-                    <!-- Dados de Horas e Escala -->
-                    <div class="grid grid-cols-3 gap-2 bg-gray-50 dark:bg-gray-700/40 p-2.5 rounded-lg text-xs font-mono">
-                        <div>
-                            <span class="text-gray-400 uppercase text-[10px] block">Previsto</span>
-                            <span class="font-semibold text-gray-700 dark:text-gray-300">{{ $this->formatHours($item['scheduled_minutes']) }}</span>
+                        <div class="col-start-1 row-start-2 text-xs tabular-nums text-gray-600 lg:col-start-2 lg:row-start-1 dark:text-gray-300">
+                            @unless ($historyUnavailable)
+                                <div>{{ $this->formatHours($item['worked_minutes']) }} trabalhadas</div>
+                                <div>{{ $this->formatHours($item['scheduled_minutes']) }} previstas</div>
+                            @endunless
                         </div>
-                        <div>
-                            <span class="text-gray-400 uppercase text-[10px] block">Trabalhado</span>
-                            <span class="font-bold text-gray-900 dark:text-white">{{ $this->formatHours($item['worked_minutes']) }}</span>
-                        </div>
-                        <div>
-                            <span class="text-gray-400 uppercase text-[10px] block">Diferença</span>
-                            @if ($item['balance_minutes'] > 0)
-                                <span class="font-bold text-emerald-600 dark:text-emerald-400">{{ $this->formatMinutes($item['balance_minutes']) }}</span>
-                            @elseif ($item['balance_minutes'] < 0)
-                                <span class="font-bold text-rose-600 dark:text-rose-400">{{ $this->formatMinutes($item['balance_minutes']) }}</span>
-                            @else
-                                <span class="text-gray-500">00h00m</span>
+                        <div class="col-start-1 row-start-3 min-w-0 lg:col-start-3 lg:row-start-1">
+                            <span class="inline-block rounded-md border px-2 py-1 text-xs font-semibold {{ $stale ? AttendanceReviewStatus::WithOccurrences->badgeClass() : $status->badgeClass() }}">
+                                {{ $historyUnavailable ? 'Histórico indisponível' : ($stale ? 'Conferência desatualizada' : $status->label()) }}
+                            </span>
+                            @if (! $historyUnavailable && $item['occurrences_count'] > 0)
+                                <p class="mt-1 text-xs text-rose-700 dark:text-rose-300">{{ $item['occurrences_count'] }} {{ $item['occurrences_count'] === 1 ? 'ocorrência' : 'ocorrências' }}</p>
                             @endif
                         </div>
-                    </div>
-
-                    <!-- Ocorrências / Justificativas -->
-                    @if ($item['occurrences_count'] > 0)
-                        <div class="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 p-2 rounded-lg border border-rose-200 dark:border-rose-800">
-                            <strong>{{ $item['occurrences_count'] }} ocorrência(s):</strong>
-                            <ul class="list-disc pl-4 mt-1 space-y-0.5">
-                                @foreach ($item['occurrences'] as $occ)
-                                    <li>{{ $occ }}</li>
-                                @endforeach
-                            </ul>
+                        <div class="col-start-2 row-span-3 row-start-1 justify-self-end lg:col-start-4 lg:row-span-1">
+                            @if (! $isClosed)
+                                <button type="button" wire:click="openReviewModal({{ $item['employee_id'] }})"
+                                    aria-label="Conferir {{ $item['name'] }}" class="{{ $actionClass }}">
+                                    Conferir
+                                </button>
+                            @elseif ($item['user_id'])
+                                <a href="{{ route('timesheet', ['userId' => $item['user_id'], 'month' => $month, 'year' => $year]) }}"
+                                    target="_blank" rel="noopener" aria-label="Espelho de {{ $item['name'] }}" class="{{ $actionClass }}">Espelho</a>
+                            @endif
                         </div>
-                    @endif
-
-                    <!-- Ações Contextuais -->
-                    <div class="flex items-center justify-end gap-2 pt-1 border-t border-gray-100 dark:border-gray-700 flex-wrap">
-                        @if ($userId)
-                            <a
-                                href="{{ route('timesheet', ['userId' => $userId, 'month' => $month, 'year' => $year]) }}"
-                                target="_blank"
-                                class="px-3 py-2 text-xs font-semibold text-gray-700 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 rounded-xl min-h-[44px] inline-flex items-center justify-center transition"
-                            >
-                                Ver Espelho
-                            </a>
-                        @endif
-
-                        @if (! $isClosed)
-                            <button
-                                wire:click="openPointAdjustmentModal({{ $item['employee_id'] }}, '{{ sprintf('%04d-%02d-01', $year, $month) }}')"
-                                type="button"
-                                class="px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800 rounded-xl min-h-[44px] inline-flex items-center justify-center transition"
-                            >
-                                Corrigir ponto
-                            </button>
-
-                            <button
-                                wire:click="openReviewModal({{ $item['employee_id'] }})"
-                                type="button"
-                                class="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs min-h-[44px] inline-flex items-center justify-center transition cursor-pointer"
-                            >
-                                {{ ! empty($item['stale']) ? 'Revisar novamente' : 'Conferir' }}
-                            </button>
-                        @endif
-                    </div>
-                </div>
-            @empty
-                <div class="bg-white dark:bg-gray-800 p-8 rounded-xl text-center text-gray-500 border border-gray-200 dark:border-gray-700">
-                    <p class="font-semibold text-gray-800 dark:text-gray-200">Nenhum colaborador localizado com os filtros aplicados.</p>
-                    @if ($statusFilter !== 'all' || ! empty($search))
-                        <button type="button" wire:click="clearFilters" class="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800 underline">
-                            Limpar filtros para ver todos do setor
-                        </button>
-                    @endif
-                </div>
-            @endforelse
-        </div>
+                    </li>
+                @empty
+                    <li class="px-4 py-6 text-sm text-gray-600 dark:text-gray-300">
+                        {{ $statusFilter !== 'all' || $search !== '' ? 'Nenhum servidor corresponde aos filtros.' : 'Nenhum servidor no setor.' }}
+                    </li>
+                @endforelse
+            </ul>
+        </section>
 
         <!-- Paginação da listagem no banco de dados -->
         @if ($totalPages > 1)
@@ -1152,11 +862,27 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                         <div class="text-xs text-gray-500 dark:text-gray-400">
                             {{ $reviewingData['department'] }} • Escala: {{ $reviewingData['schedule_name'] }}
                         </div>
-                        <div class="flex items-center gap-4 text-xs font-mono pt-1 text-gray-700 dark:text-gray-300">
+                        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono pt-1 text-gray-700 dark:text-gray-300">
                             <span>Previsto: <strong>{{ $this->formatHours($reviewingData['scheduled_minutes']) }}</strong></span>
                             <span>Trabalhado: <strong>{{ $this->formatHours($reviewingData['worked_minutes']) }}</strong></span>
                             <span>Diferença: <strong>{{ $this->formatMinutes($reviewingData['balance_minutes']) }}</strong></span>
                         </div>
+                    </div>
+
+                    <div class="flex flex-wrap gap-2">
+                        @if ($reviewingData['user_id'])
+                            <a href="{{ route('timesheet', ['userId' => $reviewingData['user_id'], 'year' => $year, 'month' => $month]) }}"
+                                target="_blank" rel="noopener" class="inline-flex min-h-11 items-center rounded-lg px-3 text-sm font-semibold text-indigo-700 hover:underline dark:text-indigo-300">
+                                Espelho de ponto
+                            </a>
+                        @endif
+                        @unless ($isClosed)
+                            <button type="button"
+                                wire:click="openPointAdjustmentModal({{ $reviewingData['employee_id'] }}, '{{ sprintf('%04d-%02d-01', $year, $month) }}')"
+                                class="min-h-11 rounded-lg border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950">
+                                Corrigir ponto
+                            </button>
+                        @endunless
                     </div>
 
                     @if ($reviewingData['occurrences_count'] > 0)
@@ -1167,21 +893,6 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                                     <li>{{ $occ }}</li>
                                 @endforeach
                             </ul>
-                            <div class="pt-2 flex items-center justify-between border-t border-rose-200/60 dark:border-rose-800/60">
-                                <p class="text-[11px] text-rose-700 dark:text-rose-400 italic">
-                                    * É obrigatório registrar justificativa/ressalva formal para concluir a conferência deste servidor com ocorrências pendentes.
-                                </p>
-                                <button
-                                    type="button"
-                                    wire:click="openPointAdjustmentModal({{ $reviewingData['employee_id'] }}, '{{ sprintf('%04d-%02d-01', $year, $month) }}')"
-                                    class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition"
-                                >
-                                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                                    </svg>
-                                    <span>Corrigir ponto</span>
-                                </button>
-                            </div>
                         </div>
                     @endif
 
