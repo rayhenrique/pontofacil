@@ -5,7 +5,7 @@ namespace App\Domain\Calendar\Services;
 use App\Enums\CalendarEventScope;
 use App\Enums\CalendarEventType;
 use App\Enums\WorkBehavior;
-use App\Models\CalendarEvent;
+use App\Models\User;
 use Carbon\Carbon;
 
 /**
@@ -125,35 +125,27 @@ class BrazilianHolidaysService
         ];
     }
 
-    /**
-     * Importa SOMENTE os feriados nacionais legais para a base de dados.
-     *
-     * @return int Quantidade de registros criados ou atualizados
-     */
+    /** @return list<array<string,mixed>> */
+    public function nationalEvents(int $year): array
+    {
+        return array_map(fn ($item) => [
+            'event_date' => $item['date'],
+            'name' => $item['name'],
+            'scope' => $item['scope']->value,
+            'type' => $item['type']->value,
+            'work_behavior' => $item['work_behavior']->value,
+            'legal_reference' => $item['legal_reference'],
+            'all_day' => true,
+            'active' => true,
+        ], $this->getNationalHolidaysForYear($year));
+    }
+
     public function importNationalHolidays(int $year, ?int $userId = null): int
     {
-        $items = $this->getNationalHolidaysForYear($year);
-        $count = 0;
+        $service = app(CalendarChangeService::class);
+        $events = $this->nationalEvents($year);
+        $impact = $service->preview($events, import: true);
 
-        foreach ($items as $item) {
-            CalendarEvent::updateOrCreate(
-                [
-                    'event_date' => $item['date'],
-                    'name' => $item['name'],
-                    'scope' => $item['scope'],
-                    'type' => $item['type'],
-                ],
-                [
-                    'work_behavior' => $item['work_behavior'],
-                    'legal_reference' => $item['legal_reference'],
-                    'all_day' => true,
-                    'active' => true,
-                    'created_by' => $userId,
-                ]
-            );
-            $count++;
-        }
-
-        return $count;
+        return $service->apply($events, null, null, true, $impact['token'], $userId ? User::findOrFail($userId) : auth()->user());
     }
 }

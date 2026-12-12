@@ -14,6 +14,7 @@ use App\Domain\Settlement\Services\WorkTimeSettlementService;
 use App\Models\CalendarEvent;
 use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\Establishment;
 use App\Models\MonthlyAttendanceReview;
@@ -61,6 +62,9 @@ class CloseMonthlyPeriodAction
         $periodEnd = Carbon::createFromDate($year, $month, 1)->endOfMonth();
 
         return DB::transaction(function () use ($year, $month, $closedBy, $notes, $periodStart, $periodEnd) {
+            // Serializa com o calendário mesmo quando ainda não existe linha para a competência.
+            Company::query()->sharedLock()->first(['id']);
+
             $lockedPeriod = ClosedPeriod::where('year', $year)
                 ->where('month', $month)
                 ->lockForUpdate()
