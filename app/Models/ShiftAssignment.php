@@ -124,6 +124,14 @@ class ShiftAssignment extends Model
         return ! $this->is_day_off;
     }
 
+    public function isOvernight24x72(): bool
+    {
+        return $this->isWorkShift()
+            && ! in_array($this->shift_type, [ShiftType::OffDay, ShiftType::OnCall], true)
+            && $this->end_at_local->gt($this->start_at_local->copy()->startOfDay()->addDay())
+            && ($this->shift_type === ShiftType::Shift24x72 || $this->workSchedule?->modality === WorkScheduleModality::TwentyFourBySeventyTwo);
+    }
+
     /**
      * Verifica se o plantão sobrepõe outro período de tempo.
      */

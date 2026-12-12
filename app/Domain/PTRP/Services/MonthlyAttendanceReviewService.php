@@ -611,6 +611,9 @@ class MonthlyAttendanceReviewService
             if ($journey->isIncomplete) {
                 $incompleteDaysCount++;
             }
+            if ($journey->reviewReason !== null) {
+                $occurrences[] = $curDate->format('d/m').' — '.$journey->reviewReason;
+            }
         }
 
         // 1. Ausência total de escala ou plantões no período

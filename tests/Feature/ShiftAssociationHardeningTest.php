@@ -22,7 +22,6 @@ use App\Models\WorkSchedule;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -341,13 +340,13 @@ class ShiftAssociationHardeningTest extends TestCase
      */
     public function test_cenario_e_plantao_24x72_continuidade_com_intervalo(): void
     {
-        $profile = LaborRuleProfile::createStandardCltProfile();
-        $config = $profile->configuration;
-        $config['allowed_modalities'][] = '24x72';
-        DB::table('labor_rule_profiles')
-            ->where('id', $profile->id)
-            ->update(['configuration' => json_encode($config)]);
-        $profile->refresh();
+        $profile = LaborRuleProfile::createStandardCltProfile()->replicate();
+        $profile->fill([
+            'code' => 'clt_plantao_24x72',
+            'name' => 'CLT Plantão 24x72',
+            'legal_reference' => 'Norma específica de teste para plantão 24x72',
+            'configuration' => ['allowed_modalities' => ['24x72']],
+        ])->save();
 
         $schedule = WorkSchedule::create([
             'company_id' => $this->company->id,

@@ -60,6 +60,7 @@ class CalculatedJourney
         public bool $isInProgress = false,
         public ?string $identifiedShiftTurn = null,
         public ?string $identifiedShiftTurnLabel = null,
+        public ?string $reviewReason = null,
     ) {}
 
     public static function formatMinutes(int $minutes, bool $withSign = false): string
@@ -101,7 +102,7 @@ class CalculatedJourney
 
     public function dailyDifferenceMinutes(): ?int
     {
-        if (! $this->hasSchedule || $this->isPendingConfiguration || $this->isIncomplete || $this->isFuture) {
+        if ($this->differenceState() !== 'calculated') {
             return null;
         }
 
@@ -115,6 +116,10 @@ class CalculatedJourney
 
     public function differenceState(): string
     {
+        if ($this->reviewReason !== null) {
+            return 'pending';
+        }
+
         if (! $this->hasSchedule || $this->isPendingConfiguration) {
             return 'uncalculable';
         }
@@ -163,6 +168,10 @@ class CalculatedJourney
 
     public function humanWorkStatement(): string
     {
+        if ($this->reviewReason !== null) {
+            return $this->reviewReason;
+        }
+
         if (! $this->hasSchedule || $this->isPendingConfiguration) {
             return 'Não foi possível calcular o saldo porque sua escala ainda precisa ser configurada.';
         }
@@ -200,6 +209,10 @@ class CalculatedJourney
 
     public function humanDifference(): string
     {
+        if ($this->reviewReason !== null) {
+            return $this->reviewReason;
+        }
+
         if (! $this->hasSchedule || $this->isPendingConfiguration) {
             return 'Não foi possível calcular o saldo porque sua escala ainda precisa ser configurada.';
         }
@@ -222,6 +235,10 @@ class CalculatedJourney
 
     public function attentionReason(): ?string
     {
+        if ($this->reviewReason !== null) {
+            return $this->reviewReason;
+        }
+
         if (! $this->hasSchedule || $this->isPendingConfiguration) {
             return 'Não foi possível calcular o saldo porque sua escala ainda precisa ser configurada.';
         }

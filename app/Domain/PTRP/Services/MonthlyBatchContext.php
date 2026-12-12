@@ -269,8 +269,10 @@ class MonthlyBatchContext
         }
 
         if ($profile === null && $employee->legal_regime === LegalRegime::CLT) {
-            $profile = $this->firstActiveProfileForRegime(LegalRegime::CLT, $date)
-                ?? $this->standardCltProfile();
+            $profile = $this->firstActiveProfileForRegime(LegalRegime::CLT, $date);
+            if (! $profile || $profile->isModalityAllowed('24x72')) {
+                $profile = $this->standardCltProfile();
+            }
         }
 
         if ($profile === null && $employee->legal_regime === LegalRegime::FederalStatutory) {
@@ -798,6 +800,10 @@ class MonthlyBatchContext
             ]);
 
             return null; // Situação ambígua: não escolher silenciosamente
+        }
+
+        if (count($shifts) === 1 && $shifts[0]->isOvernight24x72()) {
+            return $shifts[0];
         }
 
         return ! empty($crossMidnightShifts) ? reset($crossMidnightShifts) : null;

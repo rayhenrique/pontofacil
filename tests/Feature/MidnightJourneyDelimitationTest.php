@@ -4,7 +4,9 @@ namespace Tests\Feature;
 
 use App\Domain\PTRP\Actions\CalculateDailyJourneyAction;
 use App\Domain\PTRP\Enums\TreatmentEventType;
+use App\Domain\PTRP\Services\MonthlyAttendanceReviewService;
 use App\Domain\PTRP\Services\MonthlyBatchContext;
+use App\Domain\PTRP\Services\TimesheetJourneyService;
 use App\Domain\TimeClock\Actions\DetermineNextPunchDirectionAction;
 use App\Enums\LegalRegime;
 use App\Enums\ShiftStatus;
@@ -438,32 +440,48 @@ class MidnightJourneyDelimitationTest extends TestCase
     }
 
     /**
-     * 11. Plantão sem programação válida (continuidade bloqueada).
+     * 11. A saída encerra apenas o trabalho da véspera, sem autorizar o plantão.
      */
-    public function test_11_plantao_sem_programacao_valida_bloqueia_continuidade(): void
+    public function test_11_sem_plantao_preserva_trabalho_pendente_e_nova_jornada(): void
     {
         $schedule = WorkSchedule::createDefault40h();
         [$user, $employee] = $this->createEmployeeUser('Servidor Sem Plantao Atribuido', '000011', $schedule);
 
-        // Não há ShiftAssignment para o colaborador
-        $this->createPunch($employee, '2026-10-05 19:00:00', 'in');
-        $this->createPunch($employee, '2026-10-06 07:00:00', 'out');
+        $entry = $this->createPunch($employee, '2026-10-05 19:00:00', 'in');
+        $exit = $this->createPunch($employee, '2026-10-06 07:00:00', 'out');
+        $this->createPunch($employee, '2026-10-06 08:00:00', 'in');
+        $this->createPunch($employee, '2026-10-06 12:00:00', 'out');
 
         $action = app(CalculateDailyJourneyAction::class);
 
         $day5 = $action->execute($employee, Carbon::parse('2026-10-05', 'America/Maceio'));
-        $this->assertTrue($day5->isIncomplete);
-        $this->assertSame('Jornada incompleta — saída não registrada. Solicite correção.', $day5->attentionReason());
+        $this->assertSame([$entry->id, $exit->id], array_column($day5->effectivePunches, 'id'));
+        $this->assertSame(720, $day5->workedMinutes);
+        $this->assertSame(0, $day5->ordinaryMinutes);
+        $this->assertSame(0, $day5->overtimeMinutes);
+        $this->assertFalse($day5->isIncomplete);
+        $this->assertTrue($day5->isPendingSettlement);
+        $this->assertSame('pending', $day5->differenceState());
+        $this->assertNull($day5->dailyDifferenceMinutes());
+        $this->assertSame('Continuidade noturna sem plantão autorizado. Solicite conferência.', $day5->attentionReason());
 
         $day6 = $action->execute($employee, Carbon::parse('2026-10-06', 'America/Maceio'));
-        $this->assertTrue($day6->isIncomplete);
-        $this->assertSame('Jornada incompleta — saída não registrada. Solicite correção.', $day6->attentionReason());
+        $this->assertSame(240, $day6->workedMinutes);
+        $this->assertFalse($day6->isIncomplete);
+        $this->assertTrue($day6->effectivePunches[0]['is_previous_day_exit']);
+        $this->assertSame('out', $exit->refresh()->direction);
+
+        $month = app(TimesheetJourneyService::class)->resolveMonthData($user, 2026, 10);
+        $this->assertSame(960, $month['totalWorkedMinutes']);
+        $this->assertSame(4, $month['totalPunches']);
+        $this->assertSame('pending_treatment', $month['daysCalculated']['2026-10-05']['status']);
+        $this->assertSame('concluded', $month['daysCalculated']['2026-10-06']['status']);
     }
 
     /**
-     * 12. Plantão cancelado (status Cancelled bloqueia continuidade).
+     * 12. O cancelamento mantém as marcações sem gerar crédito automático.
      */
-    public function test_12_plantao_cancelado_bloqueia_continuidade(): void
+    public function test_12_plantao_cancelado_preserva_trabalho_sem_autorizar_jornada(): void
     {
         $schedule = WorkSchedule::create([
             'code' => 'PL-12X36-CANC',
@@ -494,8 +512,24 @@ class MidnightJourneyDelimitationTest extends TestCase
         $action = app(CalculateDailyJourneyAction::class);
         $day5 = $action->execute($employee, Carbon::parse('2026-10-05', 'America/Maceio'));
 
-        $this->assertTrue($day5->isIncomplete);
-        $this->assertSame('Jornada incompleta — saída não registrada. Solicite correção.', $day5->attentionReason());
+        $this->assertFalse($day5->isIncomplete);
+        $this->assertSame('Continuidade noturna sem plantão autorizado. Solicite conferência.', $day5->attentionReason());
+        $this->assertSame(720, $day5->workedMinutes);
+        $this->assertNull($day5->shiftAssignmentId);
+        $this->assertTrue($day5->isPendingSettlement);
+        $this->assertSame(0, $day5->bankCreditMinutes);
+        $this->assertSame(0, $day5->bankDebitMinutes);
+        $this->assertSame(0, $day5->destinedToPayrollMinutes);
+        $this->assertSame(0, $day5->destinedToCompensationMinutes);
+
+        $day6 = $action->execute($employee, Carbon::parse('2026-10-06', 'America/Maceio'));
+        $this->assertSame(0, $day6->workedMinutes);
+        $this->assertFalse($day6->isIncomplete);
+        $this->assertSame(2, PunchEvent::where('employee_id', $employee->id)->count());
+        $this->assertSame(ShiftStatus::Cancelled, ShiftAssignment::where('employee_id', $employee->id)->sole()->status);
+        $review = app(MonthlyAttendanceReviewService::class)->resolveEmployeeReviewData($employee, 2026, 10);
+        $this->assertSame(720, $review['worked_minutes']);
+        $this->assertContains('05/10 — '.$day5->attentionReason(), $review['occurrences']);
     }
 
     /**

@@ -307,10 +307,14 @@ class Employee extends Model
 
         // 3. Regime CLT: fallback para o perfil padrão oficial da CLT urbana
         if ($this->legal_regime === LegalRegime::CLT) {
-            return LaborRuleProfile::where('legal_regime', LegalRegime::CLT->value)
+            $profile = LaborRuleProfile::where('legal_regime', LegalRegime::CLT->value)
                 ->approved()
                 ->activeAt($targetDate)
-                ->first() ?? LaborRuleProfile::createStandardCltProfile();
+                ->first();
+
+            return $profile && ! $profile->isModalityAllowed('24x72')
+                ? $profile
+                : LaborRuleProfile::createStandardCltProfile();
         }
 
         // 4. Servidor Federal: fallback para o perfil padrão da Lei 8.112/1990

@@ -502,7 +502,8 @@ class TimesheetJourneyService
             $hasPendingTreatment = isset($pendingTreatments[$dateStr]);
 
             $totalWorkedMinutes += $workedMinutes;
-            $totalPunchesCount += count($effectivePunches);
+            // A saída usada na continuidade já é contada na sua data de registro.
+            $totalPunchesCount += count(array_filter($effectivePunches, fn ($punch) => empty($punch['is_next_day_exit'])));
 
             // Determinação de status contextual rigorosa
             $statusInfo = $this->determineDayStatus($date, $calculated, $hasPendingTreatment, $employee);
@@ -829,15 +830,15 @@ class TimesheetJourneyService
         bool $hasPendingTreatment,
         ?Employee $employee = null
     ): array {
-        if ($hasPendingTreatment) {
+        if ($hasPendingTreatment || $journey->reviewReason !== null) {
             return [
                 'key' => 'pending_treatment',
-                'label' => 'Aguardando tratamento',
+                'label' => $hasPendingTreatment ? 'Aguardando tratamento' : 'Pendente de conferência',
                 'badge_class' => 'bg-amber-50 text-amber-800 border-amber-200',
             ];
         }
 
-        $punches = $journey->effectivePunches;
+        $punches = array_filter($journey->effectivePunches, fn ($punch) => empty($punch['is_previous_day_exit']));
         $punchCount = count($punches);
 
         if ($punchCount === 0) {

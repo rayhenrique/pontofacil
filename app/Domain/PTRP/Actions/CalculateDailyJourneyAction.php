@@ -15,7 +15,6 @@ use App\Domain\Settlement\DTOs\WorkTimeApuracaoResult;
 use App\Domain\Settlement\Services\WorkTimeSettlementService;
 use App\Domain\WorkSchedule\Services\FlexibleShiftService;
 use App\Domain\WorkSchedule\Services\ShiftMidnightService;
-use App\Enums\ShiftOrigin;
 use App\Enums\ShiftStatus;
 use App\Enums\ShiftType;
 use App\Enums\WorkScheduleModality;
@@ -31,7 +30,6 @@ use App\Models\WorkTimeSettlementPolicy;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Str;
 
 class CalculateDailyJourneyAction
 {
@@ -266,6 +264,8 @@ class CalculateDailyJourneyAction
             if ($authorizedPrevShifts->count() > 1) {
                 $treatmentNotes[] = 'Alerta: múltiplos plantões autorizados com virada de meia-noite detectados na véspera — pendência para conferência do RH.';
                 $prevShift = null;
+            } elseif ($prevShifts->count() === 1 && $prevShifts->first()->isOvernight24x72()) {
+                $prevShift = $prevShifts->first();
             } else {
                 $prevShift = $authorizedPrevShifts->first();
             }
@@ -291,8 +291,7 @@ class CalculateDailyJourneyAction
             }
         }
 
-        // Confirmar se o plantão da véspera tinha de fato uma sequência em aberto (entrada sem saída correspondente antes da 00h)
-        $prevHadOpenSequence = false;
+        // Verificar as marcações da véspera para distinguir sequência aberta de intervalo no plantão.
         if ($prefetch !== null && $prefetch->neighborsResolved) {
             $prevPunchesRaw = $prefetch->prevDayPunches;
         } else {
@@ -337,6 +336,7 @@ class CalculateDailyJourneyAction
         $prevEffectiveCount = 0;
         $prevLastDir = null;
         $prevLastPunchTime = null;
+        $prevLastEntryTime = null;
         foreach ($prevPunchesRaw as $pp) {
             if (in_array((string) $pp->id, $prevDisregardedIds, true) || in_array((int) $pp->id, $prevDisregardedIds, true)) {
                 continue;
@@ -347,26 +347,36 @@ class CalculateDailyJourneyAction
                 default => 'in',
             });
             $prevLastPunchTime = Carbon::parse($pp->occurred_at_local ?? $pp->timestamp);
+            if ($prevLastDir === 'in') {
+                $prevLastEntryTime = $prevLastPunchTime;
+            }
         }
 
         foreach ($prevTreatments->where('type', TreatmentEventType::ManualPunchAdded) as $mp) {
             $prevEffectiveCount++;
             $prevLastDir = $mp->new_value_json['direction'] ?? 'in';
             $prevLastPunchTime = $mp->effective_at;
+            if ($prevLastDir === 'in') {
+                $prevLastEntryTime = $prevLastPunchTime;
+            }
         }
 
         $prevHadOpenSequence = ($prevEffectiveCount > 0 && $prevLastDir === 'in');
+        $prevHadShiftBreak = $prevShift !== null
+            && $prevLastDir === 'out'
+            && $prevLastEntryTime !== null
+            && $prevLastEntryTime->gte($prevShift->start_at_local)
+            && $prevLastEntryTime->lt($prevLastPunchTime);
 
-        // Heurística protegida: se não há shift formal ou escala com cruzamento, mas a véspera encerrou com entrada noturna
-        if (! $isPrevShiftMidnight && $prevHadOpenSequence && $prevLastPunchTime) {
+        // Sem autorização, apenas a primeira saída pode encerrar a entrada noturna da véspera.
+        if (! $isPrevShiftMidnight && ! $prevShift && $prevHadOpenSequence && $prevLastPunchTime) {
             $nightStartStr = $ruleProfile ? $ruleProfile->getNightStartTime() : '21:00';
             if ($prevLastPunchTime->hour >= 18 || $prevLastPunchTime->format('H:i') >= $nightStartStr) {
-                $isPrevShiftMidnight = true;
                 $prevScheduleEnd = $localDay->copy()->setTime(12, 0, 0);
             }
         }
 
-        if ($isPrevShiftMidnight && $prevHadOpenSequence && ! empty($effectivePunches)) {
+        if (($prevShift || $prevScheduleEnd !== null) && ($prevHadOpenSequence || $prevHadShiftBreak) && ! empty($effectivePunches)) {
             $effectivePrevEnd = $prevShift ? $prevShift->end_at_local : $prevScheduleEnd;
             $prevShiftEndWithGrace = $effectivePrevEnd->copy()->addHours(3);
             $currentShiftDir = $prevLastDir;
@@ -385,6 +395,14 @@ class CalculateDailyJourneyAction
 
                 // Se passou do limite com tolerância operacional, interrompe
                 if ($pTimestamp->gt($prevShiftEndWithGrace)) {
+                    break;
+                }
+
+                if (! $isPrevShiftMidnight && ! $prevShift) {
+                    if ($dir === 'out') {
+                        $punchRef['is_previous_day_exit'] = true;
+                        $treatmentNotes[] = "Saída vinculada à entrada de {$prevDateStr}, pendente de conferência.";
+                    }
                     break;
                 }
 
@@ -467,55 +485,6 @@ class CalculateDailyJourneyAction
                     $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_DAY, $localDay, $workSchedule);
                     $shift->refresh();
                     $scheduledMinutes = 720 - $shift->break_minutes;
-                } else {
-                    $dayStartStr = $workSchedule?->cycle_data['day_start_time'] ?? '07:00';
-                    $dayEndStr = $workSchedule?->cycle_data['day_end_time'] ?? '19:00';
-                    [$dSH, $dSM] = explode(':', $dayStartStr);
-                    [$dEH, $dEM] = explode(':', $dayEndStr);
-
-                    $startLocal = $localDay->copy()->setTime((int) $dSH, (int) $dSM, 0);
-                    $endLocal = $localDay->copy()->setTime((int) $dEH, (int) $dEM, 0);
-                    $breakMin = (int) ($workSchedule?->cycle_data['break_minutes'] ?? 60);
-
-                    $activeAssignment = $employee->workScheduleAssignments()
-                        ->where(function ($q) use ($localDay) {
-                            $dateStr = $localDay->format('Y-m-d');
-                            $q->whereDate('effective_from', '<=', $dateStr)
-                                ->orWhere('effective_from', '<=', $dateStr.' 23:59:59');
-                        })
-                        ->where(function ($q) use ($localDay) {
-                            $dateStr = $localDay->format('Y-m-d');
-                            $q->whereNull('effective_until')
-                                ->orWhereDate('effective_until', '>=', $dateStr)
-                                ->orWhere('effective_until', '>=', $dateStr);
-                        })
-                        ->first();
-
-                    $shift = ShiftAssignment::create([
-                        'shift_code' => (string) Str::uuid(),
-                        'employee_id' => $employee->id,
-                        'work_schedule_assignment_id' => $activeAssignment?->id,
-                        'work_schedule_id' => $workSchedule?->id,
-                        'start_at_utc' => $startLocal->copy()->setTimezone('UTC'),
-                        'end_at_utc' => $endLocal->copy()->setTimezone('UTC'),
-                        'start_at_local' => $startLocal,
-                        'end_at_local' => $endLocal,
-                        'timezone' => $tz,
-                        'break_minutes' => $breakMin,
-                        'expected_work_minutes' => 720 - $breakMin,
-                        'shift_type' => ShiftType::Shift12x36,
-                        'origin' => ShiftOrigin::GeneratedCycle,
-                        'status' => ShiftStatus::Scheduled,
-                        'is_day_off' => false,
-                        'is_night_shift' => false,
-                        'crosses_midnight' => false,
-                        'recognized_turn' => FlexibleShiftService::TURN_DAY,
-                        'reason' => 'Reconhecimento automático de plantão flexível diurno',
-                        'notes' => 'Plantão Flexível 12×36 — Turno Diurno reconhecido automaticamente pelas marcações.',
-                    ]);
-                    $scheduledMinutes = 720 - $breakMin;
-                    $shiftAssignmentId = $shift->id;
-                    $shiftCode = $shift->shift_code;
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_NIGHT) {
                 $identifiedShiftTurnLabel = 'Noturno';
@@ -524,55 +493,6 @@ class CalculateDailyJourneyAction
                     $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_NIGHT, $localDay, $workSchedule);
                     $shift->refresh();
                     $scheduledMinutes = 720 - $shift->break_minutes;
-                } else {
-                    $nightStartStr = $workSchedule?->cycle_data['night_start_time'] ?? '19:00';
-                    $nightEndStr = $workSchedule?->cycle_data['night_end_time'] ?? '07:00';
-                    [$nSH, $nSM] = explode(':', $nightStartStr);
-                    [$nEH, $nEM] = explode(':', $nightEndStr);
-
-                    $startLocal = $localDay->copy()->setTime((int) $nSH, (int) $nSM, 0);
-                    $endLocal = $localDay->copy()->addDay()->setTime((int) $nEH, (int) $nEM, 0);
-                    $breakMin = (int) ($workSchedule?->cycle_data['break_minutes'] ?? 60);
-
-                    $activeAssignment = $employee->workScheduleAssignments()
-                        ->where(function ($q) use ($localDay) {
-                            $dateStr = $localDay->format('Y-m-d');
-                            $q->whereDate('effective_from', '<=', $dateStr)
-                                ->orWhere('effective_from', '<=', $dateStr.' 23:59:59');
-                        })
-                        ->where(function ($q) use ($localDay) {
-                            $dateStr = $localDay->format('Y-m-d');
-                            $q->whereNull('effective_until')
-                                ->orWhereDate('effective_until', '>=', $dateStr)
-                                ->orWhere('effective_until', '>=', $dateStr);
-                        })
-                        ->first();
-
-                    $shift = ShiftAssignment::create([
-                        'shift_code' => (string) Str::uuid(),
-                        'employee_id' => $employee->id,
-                        'work_schedule_assignment_id' => $activeAssignment?->id,
-                        'work_schedule_id' => $workSchedule?->id,
-                        'start_at_utc' => $startLocal->copy()->setTimezone('UTC'),
-                        'end_at_utc' => $endLocal->copy()->setTimezone('UTC'),
-                        'start_at_local' => $startLocal,
-                        'end_at_local' => $endLocal,
-                        'timezone' => $tz,
-                        'break_minutes' => $breakMin,
-                        'expected_work_minutes' => 720 - $breakMin,
-                        'shift_type' => ShiftType::Shift12x36,
-                        'origin' => ShiftOrigin::GeneratedCycle,
-                        'status' => ShiftStatus::Scheduled,
-                        'is_day_off' => false,
-                        'is_night_shift' => true,
-                        'crosses_midnight' => true,
-                        'recognized_turn' => FlexibleShiftService::TURN_NIGHT,
-                        'reason' => 'Reconhecimento automático de plantão flexível noturno',
-                        'notes' => 'Plantão Flexível 12×36 — Turno Noturno reconhecido automaticamente pelas marcações.',
-                    ]);
-                    $scheduledMinutes = 720 - $breakMin;
-                    $shiftAssignmentId = $shift->id;
-                    $shiftCode = $shift->shift_code;
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_PENDING) {
                 $identifiedShiftTurnLabel = 'Pendente de Classificação';
@@ -612,7 +532,14 @@ class CalculateDailyJourneyAction
             }
         }
 
-        // Heurística protegida para entrada noturna em aberto sem escala ou shift formal
+        // A janela de busca preserva o trabalho registrado, sem autorizar o plantão.
+        $reviewReason = null;
+        if (! $isCurrentShiftMidnight && $shift?->isOvernight24x72()) {
+            $currentScheduleEnd = $shift->end_at_local;
+            $reviewReason = 'Plantão 24x72 sem autorização normativa. Solicite conferência.';
+        } elseif ($shift === null && $dayEffectiveCount > 0 && ($is12x36 || $workSchedule?->modality === WorkScheduleModality::TwentyFourBySeventyTwo)) {
+            $reviewReason = 'Trabalho registrado sem plantão ativo. Solicite conferência.';
+        }
         if (! $isCurrentShiftMidnight && $shift === null && $dayEffectiveCount > 0 && $dayLastDir === 'in') {
             $lastEntryPunch = $dayEffectiveBeforeNext[$dayEffectiveCount - 1];
             $lastEntryTime = $lastEntryPunch['timestamp'] instanceof CarbonInterface
@@ -620,7 +547,6 @@ class CalculateDailyJourneyAction
                 : Carbon::parse($lastEntryPunch['timestamp'] ?? ($dateStr.' '.$lastEntryPunch['time']));
             $nightStartStr = $ruleProfile ? $ruleProfile->getNightStartTime() : '21:00';
             if ($lastEntryTime->hour >= 18 || $lastEntryTime->format('H:i') >= $nightStartStr) {
-                $isCurrentShiftMidnight = true;
                 $currentScheduleEnd = $localDay->copy()->addDay()->setTime(12, 0, 0);
             }
         }
@@ -648,7 +574,7 @@ class CalculateDailyJourneyAction
             $treatmentNotes[] = 'Jornada em andamento — apuração parcial do dia.';
         }
 
-        if ($isCurrentShiftMidnight && ($shift !== null || $currentScheduleEnd !== null) && $dayEffectiveCount > 0) {
+        if (($isCurrentShiftMidnight || $currentScheduleEnd !== null) && $dayEffectiveCount > 0) {
             $effectiveCurrentEnd = $shift ? $shift->end_at_local : $currentScheduleEnd;
             $nextDate = $localDay->copy()->addDay();
             $nextDateStr = $nextDate->format('Y-m-d');
@@ -773,6 +699,14 @@ class CalculateDailyJourneyAction
                     break;
                 }
 
+                if (! $isCurrentShiftMidnight && ! $shift) {
+                    if ($dir === 'out') {
+                        $collectedNextPunches[] = $candidate;
+                        $reviewReason = 'Continuidade noturna sem plantão autorizado. Solicite conferência.';
+                    }
+                    break;
+                }
+
                 if ($npTime->gt($effectiveCurrentEnd)) {
                     if ($currentShiftDir === 'out') {
                         break;
@@ -813,12 +747,18 @@ class CalculateDailyJourneyAction
                     $effectivePunches[] = $cp;
                 }
 
-                $treatmentNotes[] = sprintf(
-                    'Plantão noturno com continuidade no dia seguinte até %s (%s).',
-                    end($collectedNextPunches)['time'],
-                    $nextDateStr
-                );
+                if ($reviewReason === null) {
+                    $treatmentNotes[] = sprintf(
+                        'Plantão noturno com continuidade no dia seguinte até %s (%s).',
+                        end($collectedNextPunches)['time'],
+                        $nextDateStr
+                    );
+                }
             }
+        }
+
+        if ($reviewReason !== null) {
+            $treatmentNotes[] = $reviewReason;
         }
 
         // 10. Pareamento Direcional e Cálculo de Minutos Trabalhados e Intervalos
@@ -999,6 +939,7 @@ class CalculateDailyJourneyAction
             $missingBreakMinutes = $expectedBreakMinutes - $breakMinutes;
         }
 
+        $hasAuthorizedSchedule = $hasSchedule && $reviewReason === null;
         if ($isFutureDay) {
             // Jornada futura da competência aberta: prevista, mas ainda não apurada.
             // Nunca classificada como déficit, falta ou extra definitivos.
@@ -1009,7 +950,7 @@ class CalculateDailyJourneyAction
             $absenceMinutes = 0;
             $holidayMinutes = 0;
             $treatmentNotes[] = 'Jornada futura — ainda não apurada.';
-        } elseif (! $hasSchedule) {
+        } elseif (! $hasAuthorizedSchedule) {
             // Ausência de escala configurada: preservar batidas, mas NÃO inventar horas previstas ou extras
             $ordinaryMinutes = 0;
             $overtimeMinutes = 0;
@@ -1113,7 +1054,7 @@ class CalculateDailyJourneyAction
             missingBreakMinutes: $missingBreakMinutes,
             physicalNightMinutes: 0,
             legalNightEquivalentMinutes: 0,
-            hasSchedule: $hasSchedule,
+            hasSchedule: $hasAuthorizedSchedule,
             isDayOff: $scheduledMinutes === 0,
             isHoliday: $calendarDay->isHoliday,
         );
@@ -1237,6 +1178,7 @@ class CalculateDailyJourneyAction
             isInProgress: $isInProgressDay,
             identifiedShiftTurn: $identifiedShiftTurn,
             identifiedShiftTurnLabel: $identifiedShiftTurnLabel,
+            reviewReason: $reviewReason,
         );
     }
 }

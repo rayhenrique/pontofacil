@@ -421,6 +421,9 @@ class Flexible12x36ShiftTest extends TestCase
         $this->assertSame(FlexibleShiftService::TURN_DAY, $journey->identifiedShiftTurn);
         $this->assertSame('Diurno', $journey->identifiedShiftTurnLabel);
         $this->assertGreaterThan(660, $journey->workedMinutes);
+        $this->assertTrue($journey->isPendingSettlement);
+        $this->assertNull($journey->shiftAssignmentId);
+        $this->assertDatabaseMissing('shift_assignments', ['employee_id' => $this->doctor->id]);
     }
 
     /**
@@ -437,6 +440,9 @@ class Flexible12x36ShiftTest extends TestCase
         $this->assertSame(FlexibleShiftService::TURN_NIGHT, $journey->identifiedShiftTurn);
         $this->assertSame('Noturno', $journey->identifiedShiftTurnLabel);
         $this->assertGreaterThan(0, $journey->physicalNightMinutes);
+        $this->assertSame(630, $journey->workedMinutes);
+        $this->assertTrue($journey->isPendingSettlement);
+        $this->assertDatabaseMissing('shift_assignments', ['employee_id' => $this->doctor->id]);
     }
 
     /**

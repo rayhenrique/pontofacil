@@ -124,7 +124,10 @@ class ShiftMidnightService
             if ($schedule->modalityAuthorizationErrorFor($employee, $start) !== null) {
                 return false;
             }
-        } elseif (in_array($typeValue, [ShiftType::Shift12x36, ShiftType::Shift24x72], true)) {
+        }
+
+        if (($schedule === null && $typeValue === ShiftType::Shift12x36)
+            || ($typeValue === ShiftType::Shift24x72 && $schedule?->modality !== WorkScheduleModality::TwentyFourBySeventyTwo)) {
             $profile = $employee->getLaborRuleProfileForDate($start) ?? LaborRuleProfile::createStandardCltProfile();
             $modKey = $typeValue === ShiftType::Shift12x36 ? '12x36' : '24x72';
             if ($profile === null || ! $profile->isModalityAllowed($modKey)) {

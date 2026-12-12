@@ -20,6 +20,8 @@ use Illuminate\Validation\ValidationException;
  */
 class LaborRuleProfile extends Model
 {
+    private const STANDARD_CLT_CODE = 'clt_urban_standard';
+
     protected $fillable = [
         'name',
         'code',
@@ -311,6 +313,11 @@ class LaborRuleProfile extends Model
 
     public function isModalityAllowed(string $modality): bool
     {
+        // Perfis padrão já gravados podem listar 24x72 mesmo sem norma específica.
+        if ($modality === '24x72' && ($this->code === self::STANDARD_CLT_CODE || blank($this->legal_reference))) {
+            return false;
+        }
+
         $allowed = $this->configuration['allowed_modalities'] ?? ['standard'];
 
         return in_array($modality, $allowed, true);
@@ -392,7 +399,7 @@ class LaborRuleProfile extends Model
     public static function createStandardCltProfile(array $attributes = []): self
     {
         return self::firstOrCreate(
-            ['code' => 'clt_urban_standard'],
+            ['code' => self::STANDARD_CLT_CODE],
             array_merge([
                 'name' => 'CLT Urbana Geral (Arts. 59-A e 73)',
                 'legal_regime' => LegalRegime::CLT,
@@ -413,7 +420,7 @@ class LaborRuleProfile extends Model
                     'scale_12x36_compensates_holidays' => true,
                     'holiday_treatment' => 'scale_offset',
                     'deduct_break_from_night' => true,
-                    'allowed_modalities' => ['standard', '12x36', '24x72', '6x1'],
+                    'allowed_modalities' => ['standard', '12x36', '6x1'],
                 ],
             ], $attributes)
         );

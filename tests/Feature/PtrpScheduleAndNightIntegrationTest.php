@@ -9,6 +9,7 @@ use App\Domain\LaborRules\Enums\NightCalculationStatus;
 use App\Domain\PTRP\Actions\CalculateDailyJourneyAction;
 use App\Domain\PTRP\Actions\CloseMonthlyPeriodAction;
 use App\Domain\PTRP\Actions\ReopenMonthlyPeriodAction;
+use App\Domain\PTRP\Services\MonthlyBatchContext;
 use App\Domain\Settlement\Enums\SettlementModality;
 use App\Domain\Settlement\Enums\SettlementPolicyApprovalStatus;
 use App\Domain\TimeClock\Actions\RecordPunchEventAction;
@@ -263,6 +264,15 @@ class PtrpScheduleAndNightIntegrationTest extends TestCase
      */
     public function test_04_plantao_24x72_configurado(): void
     {
+        $profile = LaborRuleProfile::createStandardCltProfile()->replicate();
+        $profile->fill([
+            'code' => 'clt_plantao_24x72',
+            'name' => 'CLT Plantão 24x72',
+            'legal_reference' => 'Norma específica de teste para plantão 24x72',
+            'configuration' => ['allowed_modalities' => ['24x72']],
+        ])->save();
+        $this->employee->update(['labor_rule_profile_id' => $profile->id]);
+
         $dateDay1 = Carbon::parse('2026-10-12', 'America/Maceio');
         $dateDay2 = Carbon::parse('2026-10-13', 'America/Maceio');
 
@@ -291,6 +301,53 @@ class PtrpScheduleAndNightIntegrationTest extends TestCase
         $this->assertSame(1440, $journey->workedMinutes);
         $this->assertSame(1440, $journey->ordinaryMinutes);
         $this->assertGreaterThan(0, $journey->physicalNightMinutes);
+    }
+
+    public function test_24x72_sem_vinculo_normativo_preserva_horas_para_conferencia(): void
+    {
+        LaborRuleProfile::create([
+            'code' => 'clt_plantao_24x72',
+            'name' => 'CLT Plantão 24x72',
+            'legal_regime' => LegalRegime::CLT,
+            'jurisdiction' => 'federal',
+            'effective_from' => '2026-01-01',
+            'approval_status' => LaborRuleApprovalStatus::Approved,
+            'legal_reference' => 'Norma específica de teste para plantão 24x72',
+            'configuration' => ['allowed_modalities' => ['24x72']],
+        ]);
+        $standard = LaborRuleProfile::createStandardCltProfile([
+            'configuration' => ['allowed_modalities' => ['standard', '12x36', '24x72']],
+        ]);
+        $this->assertFalse($standard->isModalityAllowed('24x72'));
+        $this->assertTrue($standard->isModalityAllowed('12x36'));
+
+        $start = Carbon::parse('2026-10-05 07:00:00', 'America/Maceio');
+        $end = $start->copy()->addDay();
+        ShiftAssignment::create([
+            'employee_id' => $this->employee->id,
+            'start_at_local' => $start,
+            'end_at_local' => $end,
+            'start_at_utc' => $start->copy()->utc(),
+            'end_at_utc' => $end->copy()->utc(),
+            'timezone' => 'America/Maceio',
+            'shift_type' => ShiftType::Shift24x72,
+            'status' => ShiftStatus::Scheduled,
+            'expected_work_minutes' => 1440,
+        ]);
+        $this->createPunch('in', $start->toDateTimeString());
+        $this->createPunch('out', $end->toDateTimeString());
+
+        $batch = new MonthlyBatchContext(collect([$this->employee]), 2026, 10);
+        foreach ([$this->calculateJourneyAction->execute($this->employee, $start), $batch->journeyFor($this->employee, $start)] as $journey) {
+            $this->assertSame($standard->id, $journey->laborRuleProfileId);
+            $this->assertSame(1440, $journey->workedMinutes);
+            $this->assertSame(0, $journey->ordinaryMinutes);
+            $this->assertTrue($journey->isPendingSettlement);
+            $this->assertStringContainsString('24x72 sem autorização', $journey->attentionReason());
+        }
+        $this->assertSame(0, $this->calculateJourneyAction->execute($this->employee, $end)->workedMinutes);
+        $this->assertSame(0, $batch->journeyFor($this->employee, $end)->workedMinutes);
+        $this->assertContains('24x72', $standard->refresh()->configuration['allowed_modalities']);
     }
 
     /**
