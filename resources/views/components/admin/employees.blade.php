@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 use Livewire\WithPagination;
@@ -76,9 +77,19 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
     public $labor_rule_profile_effective_from = '';
 
+    #[Locked]
+    public string $initialProfileId = '';
+
+    #[Locked]
+    public string $initialProfileEffectiveFrom = '';
+
+    #[Locked]
+    public string $initialLegalRegime = '';
+
     // Escala versionada
     public $work_schedule_id = '';
 
+    #[Locked]
     public $initial_work_schedule_id = '';
 
     public $schedule_effective_from = '';
@@ -121,8 +132,10 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $this->resetPage();
     }
 
-    public function openCreateModal()
+    public function openCreateModal(): void
     {
+        $this->resetValidation();
+        $this->reset(['initialProfileId', 'initialProfileEffectiveFrom', 'initialLegalRegime']);
         $this->reset([
             'employeeId', 'name', 'cpf', 'email', 'phone', 'sector_id',
             'normative_entity', 'normative_reference', 'normative_act_number',
@@ -177,9 +190,9 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         }
     }
 
-    public function openEditModal($id)
+    public function openEditModal($id): void
     {
-        $employee = Employee::with(['user', 'sector', 'workScheduleAssignments.workSchedule'])->findOrFail($id);
+        $employee = Employee::with(['user', 'workScheduleAssignments.workSchedule', 'workSchedule'])->findOrFail($id);
         $user = Auth::user();
 
         if ($user->role === UserRole::Manager) {
@@ -190,6 +203,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
             }
         }
 
+        $this->resetValidation();
         $this->employeeId = $employee->id;
         $this->name = $employee->user->name ?? '';
         $this->email = $employee->user->email ?? '';
@@ -216,14 +230,14 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
         // Jornada e Vínculo
         $this->legal_regime = $employee->legal_regime?->value ?? ($employee->legal_regime ?? 'clt');
-        $this->daily_workload_hours = $employee->daily_workload_minutes ? (string) round($employee->daily_workload_minutes / 60, 1) : '';
-        $this->weekly_workload_hours = $employee->weekly_workload_minutes ? (string) round($employee->weekly_workload_minutes / 60, 1) : '';
-        $this->monthly_workload_hours = $employee->monthly_workload_minutes ? (string) round($employee->monthly_workload_minutes / 60, 1) : '';
+        $this->daily_workload_hours = $employee->daily_workload_minutes ? (string) round($employee->daily_workload_minutes / 60, 2) : '';
+        $this->weekly_workload_hours = $employee->weekly_workload_minutes ? (string) round($employee->weekly_workload_minutes / 60, 2) : '';
+        $this->monthly_workload_hours = $employee->monthly_workload_minutes ? (string) round($employee->monthly_workload_minutes / 60, 2) : '';
         $this->workload_modality = $employee->workload_modality?->value ?? ($employee->workload_modality ?? 'fixed');
         $this->is_variable_workload = (bool) $employee->is_variable_workload;
 
         // Legislação
-        $this->normative_jurisdiction = $employee->normative_jurisdiction ?? 'municipal';
+        $this->normative_jurisdiction = $employee->normative_jurisdiction ?? '';
         $this->normative_entity = $employee->normative_entity ?? '';
         $this->normative_reference = $employee->normative_reference ?? '';
         $this->normative_act_number = $employee->normative_act_number ?? '';
@@ -232,9 +246,12 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $this->normative_notes = $employee->normative_notes ?? '';
 
         // Escala e Perfil Normativo
-        $currentProfile = $employee->getLaborRuleProfileForDate();
+        $currentProfile = $user->isAdmin() ? $employee->getLaborRuleProfileForDate() : null;
         $this->labor_rule_profile_id = $currentProfile ? (string) $currentProfile->id : (string) ($employee->labor_rule_profile_id ?? '');
         $this->labor_rule_profile_effective_from = Carbon::today()->format('Y-m-d');
+        $this->initialProfileId = $this->labor_rule_profile_id;
+        $this->initialProfileEffectiveFrom = $this->labor_rule_profile_effective_from;
+        $this->initialLegalRegime = $this->legal_regime;
 
         $currentSchedule = $employee->getWorkScheduleForDate();
         $this->work_schedule_id = $currentSchedule ? (string) $currentSchedule->id : (string) ($employee->work_schedule_id ?? '');
@@ -245,9 +262,15 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $this->showModal = true;
     }
 
-    public function save()
+    public function save(): void
     {
+        $user = Auth::user();
+        abort_unless($user->isAdmin() || $user->isManager(), 403);
+
         $employee = $this->employeeId ? Employee::with('user')->findOrFail($this->employeeId) : null;
+        if ($employee && $user->isManager()) {
+            abort_unless(app(\App\Domain\Company\Services\SectorScopeService::class)->canManageEmployee($user, $employee), 403);
+        }
         $userId = $employee?->user_id;
 
         $this->email = strtolower(trim($this->email));
@@ -282,12 +305,25 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
             'normative_effective_from' => 'nullable|date',
             'normative_effective_until' => 'nullable|date|after_or_equal:normative_effective_from',
         ], [
-            'email.email' => 'O campo e-mail deve ser um endereço válido (exemplo: example@email.com).',
-            'email.regex' => 'O campo e-mail deve ser um endereço válido (exemplo: example@email.com).',
-            'cpf.required' => 'O CPF do funcionário é obrigatório.',
-            'cpf.unique' => 'Este CPF já está cadastrado para outro funcionário.',
+            'email.email' => 'Informe um e-mail válido.',
+            'email.regex' => 'Informe um e-mail válido.',
+            'cpf.required' => 'Informe o CPF.',
+            'cpf.unique' => 'Este CPF já está cadastrado.',
             'email.unique' => 'Este e-mail já está em uso por outro usuário no sistema.',
             'normative_effective_until.after_or_equal' => 'A vigência final do ato não pode ser anterior à data de início.',
+        ], [
+            'name' => 'nome',
+            'sector_id' => 'setor',
+            'job_title' => 'cargo ou função',
+            'contract_type' => 'tipo de vínculo',
+            'legal_regime' => 'regime jurídico',
+            'workload' => 'descrição da carga horária',
+            'work_schedule_id' => 'escala',
+            'schedule_effective_from' => 'início da vigência da escala',
+            'labor_rule_profile_id' => 'perfil normativo',
+            'labor_rule_profile_effective_from' => 'início da vigência do perfil',
+            'normative_effective_from' => 'início da vigência do ato',
+            'normative_effective_until' => 'fim da vigência do ato',
         ]);
 
         $cleanCpf = preg_replace('/\D/', '', $this->cpf);
@@ -306,7 +342,6 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
             }
         }
 
-        $user = Auth::user();
         if ($user->role === UserRole::Manager) {
             $isResponsible = app(\App\Domain\Company\Services\SectorScopeService::class)->canManageSector($user, $this->sector_id !== '' ? (int) $this->sector_id : null);
 
@@ -378,12 +413,11 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
                 // Aplicação da Escala Versionada se informada
                 if (! empty($this->work_schedule_id)) {
-                    $schedule = WorkSchedule::find($this->work_schedule_id);
                     $shouldAssign = ! $employee ||
-                        $this->work_schedule_id !== $this->initial_work_schedule_id ||
-                        $targetEmployee->workScheduleAssignments()->count() === 0;
+                        (string) $this->work_schedule_id !== (string) $this->initial_work_schedule_id ||
+                        ! $targetEmployee->workScheduleAssignments()->exists();
 
-                    if ($schedule && $shouldAssign) {
+                    if ($shouldAssign && ($schedule = WorkSchedule::find($this->work_schedule_id))) {
                         app(AssignWorkScheduleAction::class)->execute(
                             employee: $targetEmployee,
                             schedule: $schedule,
@@ -396,7 +430,10 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                 }
 
                 // Aplicação do Perfil Normativo (Controlado exclusivamente pelo RH/Admin)
-                if ($user->role === UserRole::Admin) {
+                if ($user->isAdmin() && (! $employee
+                    || (string) $this->labor_rule_profile_id !== $this->initialProfileId
+                    || $this->labor_rule_profile_effective_from !== $this->initialProfileEffectiveFrom
+                    || $this->legal_regime !== $this->initialLegalRegime)) {
                     if (! empty($this->labor_rule_profile_id)) {
                         $profile = LaborRuleProfile::find($this->labor_rule_profile_id);
                         if ($profile) {
@@ -487,7 +524,9 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
     {
         $user = Auth::user();
         $isManager = $user->role === UserRole::Manager;
-        $workSchedules = WorkSchedule::where('active', true)->orderBy('name')->get();
+        $workSchedules = $this->showModal
+            ? WorkSchedule::where(fn ($query) => $query->where('active', true)->orWhere('id', (int) $this->initial_work_schedule_id))->orderBy('name')->get(['id', 'name', 'modality'])
+            : collect();
         $legalRegimes = LegalRegime::cases();
 
         $query = Employee::with(['user', 'sector', 'workScheduleAssignments.workSchedule', 'workSchedule']);
@@ -548,11 +587,11 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
         $employees = $query->orderByDesc('id')->paginate(15);
 
         $legalRegimeEnum = LegalRegime::tryFrom($this->legal_regime);
-        $compatibleProfiles = LaborRuleProfile::query()
+        $compatibleProfiles = $this->showModal && $user->isAdmin() ? LaborRuleProfile::query()
             ->approved()
             ->when($legalRegimeEnum, fn ($q) => $q->forRegime($legalRegimeEnum))
             ->orderBy('name')
-            ->get();
+            ->get(['id', 'name', 'jurisdiction', 'version', 'legal_reference', 'configuration']) : collect();
 
         return [
             'employees' => $employees,
@@ -590,7 +629,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                 </div>
             </div>
         @endif
-        
+
         @if (session()->has('message'))
             <div class="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800 text-sm font-medium">
                 {{ session('message') }}
@@ -675,7 +714,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                 @php
                     $activeSchedule = $employee->getWorkScheduleForDate();
                     $rawCpfTable = preg_replace('/\D/', '', $employee->cpf ?? '');
-                    $displayCpf = strlen($rawCpfTable) === 11 
+                    $displayCpf = strlen($rawCpfTable) === 11
                         ? substr($rawCpfTable, 0, 3) . '.***.***-' . substr($rawCpfTable, 9, 2)
                         : $employee->cpf;
                 @endphp
@@ -807,8 +846,8 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                 <div class="text-xs font-semibold text-indigo-600 font-mono">{{ $employee->getWorkloadDescription() }}</div>
                                 @php
                                     $rawCpfTable = preg_replace('/\D/', '', $employee->cpf ?? '');
-                                    $displayCpf = strlen($rawCpfTable) === 11 
-                                        ? substr($rawCpfTable, 0, 3) . '.***.***-' . substr($rawCpfTable, 9, 2) 
+                                    $displayCpf = strlen($rawCpfTable) === 11
+                                        ? substr($rawCpfTable, 0, 3) . '.***.***-' . substr($rawCpfTable, 9, 2)
                                         : $employee->cpf;
                                 @endphp
                                 <div class="text-xs text-gray-400 font-mono mt-0.5">{{ $displayCpf }}</div>
@@ -884,15 +923,11 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                  }">
                 <div>
                     <h3 class="text-lg leading-6 font-bold text-gray-900 border-b pb-2" id="modal-title">
-                        {{ $employeeId ? 'Editar Dados do Funcionário' : 'Cadastrar Novo Funcionário' }}
+                        {{ $employeeId ? 'Editar servidor' : 'Cadastrar servidor' }}
                     </h3>
                     @if(!$employeeId)
                         <p class="mt-2 text-xs text-gray-500">
                             O usuário será criado automaticamente. Senha inicial padrão: <strong class="text-indigo-600 font-mono">12345678</strong>
-                        </p>
-                    @else
-                        <p class="mt-2 text-xs text-gray-500">
-                            Atualize os dados funcionais, regime jurídico e escala versionada do colaborador.
                         </p>
                     @endif
 
@@ -904,65 +939,48 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
 
                     <div class="mt-4">
                         <form wire:submit="save" class="space-y-5">
-                            <!-- BLOCO 1: IDENTIFICAÇÃO E ACESSO -->
-                            <div>
-                                <h4 class="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                                    <svg class="w-4 h-4 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
-                                    Identificação e Contato
-                                </h4>
+                            @if ($errors->any())
+                                <div role="alert" class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+                                    <p class="font-semibold">Confira os campos destacados.</p>
+                                    <ul class="mt-1 list-disc pl-5">
+                                        @foreach ($errors->all() as $message)
+                                            <li>{{ $message }}</li>
+                                        @endforeach
+                                    </ul>
+                                </div>
+                            @endif
+
+                            <section class="space-y-3 rounded-xl border border-slate-200 p-3 sm:p-4">
+                                <h4 class="text-sm font-bold text-slate-900">Identificação</h4>
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                                     <div class="sm:col-span-2">
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Nome Completo</label>
-                                        <input type="text" wire:model="name" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" required>
+                                        <label for="employee-name" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Nome Completo</label>
+                                        <input type="text" id="employee-name" wire:model="name" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" required>
                                         @error('name') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                     </div>
                                     <div class="sm:col-span-2">
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">E-mail (Login)</label>
-                                        <input type="email" wire:model="email" @input="$event.target.value = $event.target.value.toLowerCase().trim()" placeholder="example@email.com" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
+                                        <label for="employee-email" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">E-mail (Login)</label>
+                                        <input type="email" id="employee-email" wire:model="email" @input="$event.target.value = $event.target.value.toLowerCase().trim()" placeholder="example@email.com" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
                                         @error('email') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                     </div>
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">CPF</label>
-                                        <input type="text" wire:model="cpf" @input="formatCpf($event.target)" maxlength="14" placeholder="000.000.000-00" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-mono" required>
+                                        <label for="employee-cpf" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">CPF</label>
+                                        <input type="text" id="employee-cpf" wire:model="cpf" @input="formatCpf($event.target)" maxlength="14" placeholder="000.000.000-00" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-mono" required>
                                         @error('cpf') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                     </div>
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Telefone</label>
-                                        <input type="text" wire:model="phone" @input="formatPhone($event.target)" maxlength="17" placeholder="(82) 9 9999-9999" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-mono">
+                                        <label for="employee-phone" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Telefone</label>
+                                        <input type="text" id="employee-phone" wire:model="phone" @input="formatPhone($event.target)" maxlength="17" placeholder="(82) 9 9999-9999" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-mono">
                                         @error('phone') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                     </div>
-                                    <div class="sm:col-span-2">
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">
-                                            Setor de Lotação {{ $isManager ? '(Setores sob sua responsabilidade)' : '' }}
-                                        </label>
-                                        <select wire:model="sector_id" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required {{ $isManager && $managedSectorsCount === 0 ? 'disabled' : '' }}>
-                                            <option value="">Selecione um setor</option>
-                                            @foreach($sectors as $sector)
-                                                <option value="{{ $sector->id }}">{{ $sector->name }}</option>
-                                            @endforeach
-                                        </select>
-                                        @error('sector_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
-                                    </div>
                                 </div>
-                            </div>
-
-                            <!-- BLOCO 2: JORNADA E VÍNCULO (NOVO PADRÃO ESTRUTURADO) -->
-                            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
-                                <div class="flex items-center justify-between border-b border-slate-200 pb-2">
-                                    <div>
-                                        <h4 class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-                                            <svg class="w-4 h-4 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
-                                            Jornada e Vínculo
-                                        </h4>
-                                        <p class="text-[11px] text-slate-500">Regime jurídico, modalidades de carga horária e escala de trabalho.</p>
-                                    </div>
-                                    <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-100 text-indigo-700">PTRP / Portaria 671</span>
-                                </div>
-
+                            </section>
+                            <section class="space-y-3 rounded-xl border border-slate-200 p-3 sm:p-4">
+                                <h4 class="text-sm font-bold text-slate-900">Vínculo funcional</h4>
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Regime Jurídico</label>
-                                        <select wire:model.live="legal_regime" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-medium" required>
+                                        <label for="employee-legal-regime" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Regime Jurídico</label>
+                                        <select id="employee-legal-regime" wire:model.live="legal_regime" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white font-medium" required>
                                             <option value="clt">CLT (Consolidação das Leis do Trabalho)</option>
                                             <option value="federal_statutory">Estatutário Federal</option>
                                             <option value="state_statutory">Estatutário Estadual</option>
@@ -973,8 +991,8 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                     </div>
 
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Tipo de Vínculo</label>
-                                        <select wire:model="contract_type" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
+                                        <label for="employee-contract-type" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Tipo de Vínculo</label>
+                                        <select id="employee-contract-type" wire:model="contract_type" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
                                             <option value="Efetivo">Efetivo (Concursado)</option>
                                             <option value="Contratado">Contratado (Processo Seletivo / PSS)</option>
                                             <option value="Comissionado">Comissionado</option>
@@ -986,8 +1004,8 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                     </div>
 
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Cargo / Função</label>
-                                        <input type="text" list="cargos-list" wire:model="job_title" placeholder="Ex: Enfermeiro(a)" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
+                                        <label for="employee-job-title" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Cargo ou função</label>
+                                        <input type="text" list="cargos-list" id="employee-job-title" wire:model="job_title" placeholder="Ex: Enfermeiro(a)" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
                                         <datalist id="cargos-list">
                                             <option value="Enfermeiro(a)">
                                             <option value="Médico(a)">
@@ -1001,17 +1019,114 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                     </div>
 
                                     <div>
-                                        <label class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Zona</label>
-                                        <select wire:model="zone" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
+                                        <label for="employee-zone" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Zona</label>
+                                        <select id="employee-zone" wire:model="zone" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required>
                                             <option value="Urbana">Urbana</option>
                                             <option value="Rural">Rural</option>
                                         </select>
                                         @error('zone') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                     </div>
+                                    <div class="sm:col-span-2">
+                                        <label for="employee-sector" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">
+                                            Setor de Lotação {{ $isManager ? '(Setores sob sua responsabilidade)' : '' }}
+                                        </label>
+                                        <select id="employee-sector" wire:model="sector_id" class="block w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" required {{ $isManager && $managedSectorsCount === 0 ? 'disabled' : '' }}>
+                                            <option value="">Selecione um setor</option>
+                                            @foreach($sectors as $sector)
+                                                <option value="{{ $sector->id }}">{{ $sector->name }}</option>
+                                            @endforeach
+                                        </select>
+                                        @error('sector_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
+                                    </div>
+                                </div>
+                            </section>
+                            <section class="space-y-3 rounded-xl border border-slate-200 p-3 sm:p-4">
+                                <h4 class="text-sm font-bold text-slate-900">Jornada</h4>
+                                @php
+                                    $selectedSchedule = $workSchedules->firstWhere('id', (int) $work_schedule_id);
+                                    $workloadParts = [];
+                                    if ($is_variable_workload || $workload_modality === WorkloadModality::VariableBySchedule->value) {
+                                        $workloadParts[] = 'Meta mensal variável';
+                                    }
+                                    foreach (['por dia' => $daily_workload_hours, 'por semana' => $weekly_workload_hours, 'por mês' => $is_variable_workload ? '' : $monthly_workload_hours] as $period => $hours) {
+                                        if (is_numeric($hours) && (float) $hours > 0) {
+                                            $workloadParts[] = str_replace('.', ',', (string) $hours).' h '.$period;
+                                        }
+                                    }
+                                @endphp
+                                <div class="rounded-lg bg-indigo-50 px-3 py-2 text-sm text-indigo-900">
+                                    <p class="font-semibold">{{ $selectedSchedule?->name ?? 'Sem escala selecionada' }}</p>
+                                    <p>{{ implode(' · ', array_filter([$selectedSchedule?->modality?->label(), ...$workloadParts])) ?: ($workload ?: 'Carga horária não informada') }}</p>
                                 </div>
 
-                                <!-- SUB-BLOCO LEGISLAÇÃO APLICÁVEL (Exibido para Estatutários ou Outro) -->
-                                @if(in_array($legal_regime, ['state_statutory', 'municipal_statutory', 'other', 'federal_statutory']))
+                                <!-- SUB-BLOCO ESCALA DE TRABALHO E VIGÊNCIA HISTÓRICA -->
+                                <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
+                                    <h5 class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                        <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
+                                        Atribuição de escala
+                                    </h5>
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="employee-work-schedule-id" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Escala de trabalho</label>
+                                            <select id="employee-work-schedule-id" wire:model.live="work_schedule_id" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-medium">
+                                                <option value="">Selecione uma escala</option>
+                                                @foreach($workSchedules as $schedule)
+                                                    <option value="{{ $schedule->id }}">{{ $schedule->name }} ({{ $schedule->modality?->label() ?? 'Semanal' }})</option>
+                                                @endforeach
+                                            </select>
+                                            @error('work_schedule_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
+                                        </div>
+                                        @if ($work_schedule_id || $errors->has('schedule_effective_from'))
+                                        <div>
+                                            <label for="employee-schedule-effective-from" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da nova vigência</label>
+                                            <input type="date" id="employee-schedule-effective-from" wire:model="schedule_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
+                                            @error('schedule_effective_from') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
+                                        </div>
+                                        @endif
+                                    </div>
+                                    @if ($work_schedule_id)
+                                        <p class="text-xs text-slate-600">Uma nova atribuição começa na data informada e preserva o histórico.</p>
+                                    @endif
+                                </div>
+                            </section>
+                            @php
+                                $normativeHasErrors = $errors->hasAny(['normative_effective_from', 'normative_effective_until']);
+                                $advancedHasErrors = $normativeHasErrors || $errors->hasAny(['labor_rule_profile_id', 'labor_rule_profile_effective_from', 'workload']);
+                            @endphp
+                            <details wire:key="employee-advanced-{{ (int) $advancedHasErrors }}" wire:ignore.self @if ($advancedHasErrors) open @endif
+                                class="rounded-xl border border-slate-200 bg-slate-50/70">
+                                <summary class="cursor-pointer px-4 py-3 text-sm font-bold text-slate-900">Configurações avançadas</summary>
+                                <div class="space-y-3 px-3 pb-3 sm:px-4">
+                                <!-- SUB-BLOCO CARGA HORÁRIA ESTRUTURADA -->
+                                <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
+                                    <div class="flex flex-wrap items-center justify-between gap-2">
+                                        <h5 class="text-xs font-bold text-slate-800">Carga horária</h5>
+                                        <div class="flex items-center gap-2">
+                                            <input type="checkbox" id="is_var" wire:model.live="is_variable_workload" class="rounded text-indigo-600 focus:ring-indigo-500">
+                                            <label for="is_var" class="text-xs text-slate-700 font-medium">Meta mensal variável por escala</label>
+                                        </div>
+                                    </div>
+                                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                        <div>
+                                            <label for="employee-weekly-workload-hours" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Horas Semanais</label>
+                                            <input type="number" step="any" id="employee-weekly-workload-hours" wire:model="weekly_workload_hours" placeholder="40" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="employee-daily-workload-hours" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Horas Diárias</label>
+                                            <input type="number" step="any" id="employee-daily-workload-hours" wire:model="daily_workload_hours" placeholder="8" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="employee-monthly-workload-hours" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Meta Mensal (h)</label>
+                                            <input type="number" step="any" id="employee-monthly-workload-hours" wire:model="monthly_workload_hours" placeholder="Opcional (ex: 200)" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono" {{ $is_variable_workload ? 'disabled' : '' }}>
+                                        </div>
+                                        <div>
+                                            <label for="employee-workload" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Descrição da carga horária</label>
+                                            <input type="text" id="employee-workload" wire:model="workload" placeholder="40h" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
+                                            @error('workload') <span class="mt-1 block text-xs text-red-500">{{ $message }}</span> @enderror
+                                        </div>
+                                    </div>
+                                </div>
+                                @if($normativeHasErrors || in_array($legal_regime, ['state_statutory', 'municipal_statutory', 'other', 'federal_statutory']))
                                 <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
                                     <h5 class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                                         <svg class="w-3.5 h-3.5 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
@@ -1019,25 +1134,30 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                     </h5>
                                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Ente Federativo / Órgão</label>
-                                            <input type="text" wire:model="normative_entity" placeholder="Ex: Prefeitura Municipal de Maceió" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
+                                            <label for="employee-normative-entity" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Ente Federativo / Órgão</label>
+                                            <input type="text" id="employee-normative-entity" wire:model="normative_entity" placeholder="Ex: Prefeitura Municipal de Maceió" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
                                         </div>
                                         <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Referência Normativa / Estatuto</label>
-                                            <input type="text" wire:model="normative_reference" placeholder="Ex: Lei Complementar Municipal nº 1.234/2015" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
+                                            <label for="employee-normative-reference" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Referência Normativa / Estatuto</label>
+                                            <input type="text" id="employee-normative-reference" wire:model="normative_reference" placeholder="Ex: Lei Complementar Municipal nº 1.234/2015" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
                                         </div>
                                         <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Número e Identificação do Ato</label>
-                                            <input type="text" wire:model="normative_act_number" placeholder="Ex: Decreto nº 9.876/2020" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
+                                            <label for="employee-normative-act-number" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Número e Identificação do Ato</label>
+                                            <input type="text" id="employee-normative-act-number" wire:model="normative_act_number" placeholder="Ex: Decreto nº 9.876/2020" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
                                         </div>
                                         <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da Vigência do Ato</label>
-                                            <input type="date" wire:model="normative_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
+                                            <label for="employee-normative-effective-from" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da Vigência do Ato</label>
+                                            <input type="date" id="employee-normative-effective-from" wire:model="normative_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg">
+                                            @error('normative_effective_from') <span class="mt-1 block text-xs text-red-500">{{ $message }}</span> @enderror
+                                        </div>
+                                        <div>
+                                            <label for="employee-normative-until" class="mb-1 block text-xs font-semibold text-gray-700">Fim da vigência do ato</label>
+                                            <input id="employee-normative-until" type="date" wire:model="normative_effective_until" class="block w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm">
+                                            @error('normative_effective_until') <span class="mt-1 block text-xs text-red-500">{{ $message }}</span> @enderror
                                         </div>
                                     </div>
                                 </div>
                                 @endif
-
                                 <!-- SUB-BLOCO PERFIL NORMATIVO APLICÁVEL (RH / PTRP) -->
                                 <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
                                     <div class="flex items-center justify-between">
@@ -1062,9 +1182,12 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                     @else
                                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                             <div>
-                                                <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Perfil Homologado / Aprovado</label>
-                                                <select wire:model.live="labor_rule_profile_id" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-medium">
+                                                <label for="employee-labor-rule-profile-id" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Perfil Homologado / Aprovado</label>
+                                                <select id="employee-labor-rule-profile-id" wire:model.live="labor_rule_profile_id" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-medium">
                                                     <option value="">Padrão geral do regime (se houver norma federal/CLT)</option>
+                                                    @if ($labor_rule_profile_id && ! $compatibleProfiles->contains('id', (int) $labor_rule_profile_id))
+                                                        <option value="{{ $labor_rule_profile_id }}">Perfil atual fora da lista de perfis compatíveis</option>
+                                                    @endif
                                                     @foreach($compatibleProfiles as $prof)
                                                         <option value="{{ $prof->id }}">
                                                             {{ $prof->name }} (v{{ $prof->version }}) — {{ $prof->jurisdiction === 'municipal' ? 'Municipal' : ($prof->jurisdiction === 'state' ? 'Estadual' : 'Federal') }}
@@ -1074,11 +1197,13 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                                 @error('labor_rule_profile_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                             </div>
 
+                                            @if ($labor_rule_profile_id || $errors->has('labor_rule_profile_effective_from'))
                                             <div>
-                                                <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da Vigência do Perfil</label>
-                                                <input type="date" wire:model="labor_rule_profile_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
+                                                <label for="employee-labor-rule-profile-effective-from" class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da Vigência do Perfil</label>
+                                                <input type="date" id="employee-labor-rule-profile-effective-from" wire:model="labor_rule_profile_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
                                                 @error('labor_rule_profile_effective_from') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
                                             </div>
+                                            @endif
                                         </div>
 
                                         @if($compatibleProfiles->isEmpty())
@@ -1102,7 +1227,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                                     </div>
                                                     <p class="text-[11px] text-slate-600">Ref: {{ $selectedProfileModel->legal_reference ?? 'Sem referência informada' }}</p>
                                                     <div class="flex flex-wrap gap-1.5 pt-1">
-                                                        <span class="text-[10px] text-slate-500 font-semibold">Modalidades Autorizadas:</span>
+                                                        <span class="text-[10px] text-slate-500 font-semibold">Modalidades configuradas</span>
                                                         @php $mods = $selectedProfileModel->configuration['allowed_modalities'] ?? ['standard']; @endphp
                                                         @foreach($mods as $modKey)
                                                             <span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold">
@@ -1115,72 +1240,14 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                         @endif
                                     @endif
                                 </div>
-
-                                <!-- SUB-BLOCO CARGA HORÁRIA ESTRUTURADA -->
-                                <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
-                                    <div class="flex items-center justify-between">
-                                        <h5 class="text-xs font-bold text-slate-800">Carga Horária Estruturada</h5>
-                                        <div class="flex items-center gap-2">
-                                            <input type="checkbox" id="is_var" wire:model.live="is_variable_workload" class="rounded text-indigo-600 focus:ring-indigo-500">
-                                            <label for="is_var" class="text-xs text-slate-700 font-medium">Meta mensal variável por escala</label>
-                                        </div>
-                                    </div>
-                                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Horas Semanais</label>
-                                            <input type="number" step="0.5" wire:model="weekly_workload_hours" placeholder="40" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
-                                        </div>
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Horas Diárias</label>
-                                            <input type="number" step="0.5" wire:model="daily_workload_hours" placeholder="8" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
-                                        </div>
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Meta Mensal (h)</label>
-                                            <input type="number" step="0.5" wire:model="monthly_workload_hours" placeholder="Opcional (ex: 200)" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono" {{ $is_variable_workload ? 'disabled' : '' }}>
-                                        </div>
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Texto Legado</label>
-                                            <input type="text" wire:model="workload" placeholder="40h" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
-                                        </div>
-                                    </div>
                                 </div>
-
-                                <!-- SUB-BLOCO ESCALA DE TRABALHO E VIGÊNCIA HISTÓRICA -->
-                                <div class="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3">
-                                    <h5 class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                                        <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                                        Escala de Trabalho & Vigência Versionada
-                                    </h5>
-                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Modelo de Escala</label>
-                                            <select wire:model.live="work_schedule_id" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-medium">
-                                                <option value="">Selecione uma escala</option>
-                                                @foreach($workSchedules as $schedule)
-                                                    <option value="{{ $schedule->id }}">{{ $schedule->name }} ({{ $schedule->modality?->label() ?? 'Semanal' }})</option>
-                                                @endforeach
-                                            </select>
-                                            @error('work_schedule_id') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
-                                        </div>
-                                        <div>
-                                            <label class="block text-[11px] font-semibold text-gray-600 uppercase mb-0.5">Início da Vigência da Escala</label>
-                                            <input type="date" wire:model="schedule_effective_from" class="block w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg font-mono">
-                                            @error('schedule_effective_from') <span class="text-red-500 text-xs mt-1 block">{{ $message }}</span> @enderror
-                                        </div>
-                                    </div>
-                                    <div class="rounded-lg bg-indigo-50/70 border border-indigo-200/80 p-2.5 text-xs text-indigo-900 flex items-start gap-2">
-                                        <svg class="w-4 h-4 text-indigo-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-                                        <span>Esta mudança será aplicada a partir da data informada. Escalas anteriores serão preservadas no histórico para apurações passadas.</span>
-                                    </div>
-                                </div>
-                            </div>
-                            
+                            </details>
                             <div class="mt-5 sm:mt-6 flex flex-col-reverse sm:flex-row sm:justify-end gap-3 border-t pt-4">
                                 <button type="button" wire:click="$set('showModal', false)" class="w-full sm:w-auto inline-flex justify-center rounded-xl border border-gray-300 px-4 py-2 bg-white text-sm font-semibold text-gray-700 hover:bg-gray-50">
                                     Cancelar
                                 </button>
                                 <button type="submit" @if($isManager && $managedSectorsCount === 0) disabled @endif class="w-full sm:w-auto inline-flex justify-center rounded-xl px-5 py-2 bg-indigo-600 text-sm font-semibold text-white hover:bg-indigo-700 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed">
-                                    <span wire:loading.remove wire:target="save">{{ $employeeId ? 'Salvar Alterações' : 'Salvar Funcionário' }}</span>
+                                    <span wire:loading.remove wire:target="save">{{ $employeeId ? 'Salvar Alterações' : 'Cadastrar servidor' }}</span>
                                     <span wire:loading wire:target="save">Salvando...</span>
                                 </button>
                             </div>

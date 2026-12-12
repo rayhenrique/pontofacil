@@ -161,6 +161,13 @@ As correções se aplicam ao cálculo aberto. Não há migração, regravação 
 - PHPUnit direcionado · 74 testes aprovados e 10.004 asserções. Os cenários verificam subtotais, escopo de exportação, paridade noturna, abono e histórico. No cenário SQLite de 10 servidores, foram 24 consultas no relatório aberto e 25 na conferência. Pint, build e `git diff --check` passaram.
 - O Edge gerou o setorial e o consolidado de teste em PDF A4 paisagem. Os testes verificaram também o CSV UTF-8 com BOM e o separador existente. Fica pendente a homologação com o RH de relatórios extensos, incluindo quebras de página e leitura dos subtotais.
 
+## Etapa 05 — Cadastro e edição de servidores
+
+- O formulário tem quatro seções. Identificação, vínculo funcional e jornada ficam à vista. Configurações avançadas começam recolhidas e abrem quando contêm erros. A vigência da escala depende da seleção, e os campos do ato normativo dependem do regime ou de validação pendente. O fim da vigência do ato pode ser corrigido no formulário.
+- Os campos condicionais mantêm seus valores no estado Livewire. O resumo mostra escala, modalidade e carga. Uma edição simples preserva a carga em minutos e evita criar vigência do perfil quando perfil, regime e data permanecem iguais. A gravação verifica os setores de origem e destino para gestores.
+- As opções de escala e perfil são buscadas somente com o formulário aberto. A consulta de perfis é exclusiva do RH/admin. Na medição em SQLite com dados fictícios, a lista vazia fez 2 consultas, a abertura do cadastro fez 4 e a abertura da edição com um servidor fez 17. O teste da listagem com 15 servidores manteve o limite de menos de 15 consultas.
+- PHPUnit direcionado · 82 testes aprovados, 452 asserções. Pint, build e `git diff --check` passaram. O Edge renderizou criação, edição e erro de validação em 390 e 1.414 px, sem rolagem horizontal no formulário. A seção avançada abriu no cenário com erro. A homologação autenticada das interações em navegador permanece pendente.
+
 ## Checklist das próximas etapas
 
 - [ ] Definir com RH e gestores a sequência de telas, campos e ações que será simplificada, por fluxo e perfil.

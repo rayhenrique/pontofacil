@@ -3,11 +3,13 @@
 namespace Tests\Feature;
 
 use App\Domain\Company\Services\CurrentCompany;
+use App\Domain\WorkSchedule\Actions\AssignWorkScheduleAction;
 use App\Enums\LegalRegime;
 use App\Enums\UserRole;
 use App\Models\Company;
 use App\Models\Employee;
 use App\Models\Establishment;
+use App\Models\LaborRuleProfile;
 use App\Models\Sector;
 use App\Models\User;
 use App\Models\WorkSchedule;
@@ -341,6 +343,88 @@ class EmployeesSearchFiltersPaginationTest extends TestCase
         $component->assertSet('search', 'Roberto')
             ->assertSet('sectorFilter', (string) $this->sectorTech->id)
             ->assertSee('Roberto Antunes');
+    }
+
+    public function test_create_form_opens_advanced_section_for_errors_and_preserves_conditional_values(): void
+    {
+        DB::enableQueryLog();
+        $component = Livewire::actingAs($this->admin)->test('admin.employees');
+        $listQueries = collect(DB::getQueryLog())->pluck('query')->implode(' ');
+        DB::disableQueryLog();
+        $this->assertStringNotContainsString('labor_rule_profiles', $listQueries);
+
+        $component->call('openCreateModal')
+            ->assertSeeHtml('wire:key="employee-advanced-0"')
+            ->assertDontSeeHtml('wire:model="schedule_effective_from"')
+            ->set('work_schedule_id', (string) $this->scheduleStandard->id)
+            ->set('schedule_effective_from', '2026-12-20')
+            ->set('work_schedule_id', '')
+            ->assertDontSeeHtml('wire:model="schedule_effective_from"')
+            ->assertSet('schedule_effective_from', '2026-12-20')
+            ->set('legal_regime', LegalRegime::MunicipalStatutory->value)
+            ->set('normative_reference', 'Norma de teste')
+            ->set('legal_regime', LegalRegime::CLT->value)
+            ->assertDontSeeHtml('wire:model="normative_reference"')
+            ->set('name', 'Servidor de Teste')
+            ->set('email', 'servidor@example.test')
+            ->set('cpf', '123.456.789-02')
+            ->set('sector_id', (string) $this->sectorTech->id)
+            ->set('workload', '')
+            ->call('save')
+            ->assertHasErrors(['workload' => 'required'])
+            ->assertSeeHtml('wire:key="employee-advanced-1"')
+            ->assertSet('normative_reference', 'Norma de teste')
+            ->set('workload', '40h')
+            ->call('save')
+            ->assertHasNoErrors()
+            ->assertSet('showModal', false);
+
+        $this->assertDatabaseHas('employees', ['cpf' => '123.456.789-02', 'normative_reference' => 'Norma de teste']);
+    }
+
+    public function test_edit_without_assignment_changes_preserves_advanced_values_and_history(): void
+    {
+        $employee = $this->createEmployee('Servidor com histórico', 'historico@example.test', $this->sectorTech);
+        $employee->assignLaborRuleProfile(LaborRuleProfile::createStandardCltProfile(), '2026-01-01');
+        app(AssignWorkScheduleAction::class)->execute($employee, $this->scheduleStandard, '2026-01-01', assignedBy: $this->admin);
+        $employee->update([
+            'daily_workload_minutes' => 422,
+            'weekly_workload_minutes' => 2101,
+            'monthly_workload_minutes' => 9803,
+            'is_variable_workload' => true,
+            'normative_notes' => 'Condição histórica de teste',
+        ]);
+
+        Livewire::actingAs($this->admin)->test('admin.employees')
+            ->call('openEditModal', $employee->id)
+            ->assertSee('7,03 h por dia')
+            ->set('job_title', 'Função atualizada')
+            ->call('save')
+            ->assertHasNoErrors();
+
+        $this->assertDatabaseHas('employees', [
+            'id' => $employee->id,
+            'job_title' => 'Função atualizada',
+            'daily_workload_minutes' => 422,
+            'weekly_workload_minutes' => 2101,
+            'monthly_workload_minutes' => 9803,
+            'normative_notes' => 'Condição histórica de teste',
+        ]);
+        $this->assertSame('2026-01-01', $employee->laborRuleProfileAssignments()->sole()->effective_from->format('Y-m-d'));
+        $this->assertSame('2026-01-01', $employee->workScheduleAssignments()->sole()->effective_from->format('Y-m-d'));
+    }
+
+    public function test_manager_cannot_move_an_employee_from_outside_their_scope(): void
+    {
+        $employee = $this->createEmployee('Servidor de outro setor', 'outro@example.test', $this->sectorHr);
+
+        Livewire::actingAs($this->manager)->test('admin.employees')
+            ->set('employeeId', $employee->id)
+            ->set('sector_id', (string) $this->sectorTech->id)
+            ->call('save')
+            ->assertForbidden();
+
+        $this->assertDatabaseHas('employees', ['id' => $employee->id, 'sector_id' => $this->sectorHr->id]);
     }
 
     public function test_work_schedule_relation_loaded_avoids_n_plus_one_queries(): void
