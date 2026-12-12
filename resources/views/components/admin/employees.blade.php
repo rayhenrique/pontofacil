@@ -591,7 +591,7 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
             ->approved()
             ->when($legalRegimeEnum, fn ($q) => $q->forRegime($legalRegimeEnum))
             ->orderBy('name')
-            ->get(['id', 'name', 'jurisdiction', 'version', 'legal_reference', 'configuration']) : collect();
+            ->get(['id', 'name', 'code', 'jurisdiction', 'version', 'legal_reference', 'configuration', 'effective_from', 'effective_until']) : collect();
 
         return [
             'employees' => $employees,
@@ -1226,12 +1226,17 @@ new #[Layout('layouts.app')] #[Title('Gerenciar Funcionários')] class extends C
                                                         <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">Aprovado v{{ $selectedProfileModel->version }}</span>
                                                     </div>
                                                     <p class="text-[11px] text-slate-600">Ref: {{ $selectedProfileModel->legal_reference ?? 'Sem referência informada' }}</p>
+                                                    <p class="text-xs text-slate-700">Vigência de {{ $selectedProfileModel->effective_from->format('d/m/Y') }} {{ $selectedProfileModel->effective_until ? 'até '.$selectedProfileModel->effective_until->format('d/m/Y') : 'em diante' }}</p>
                                                     <div class="flex flex-wrap gap-1.5 pt-1">
                                                         <span class="text-[10px] text-slate-500 font-semibold">Modalidades configuradas</span>
                                                         @php $mods = $selectedProfileModel->configuration['allowed_modalities'] ?? ['standard']; @endphp
                                                         @foreach($mods as $modKey)
                                                             <span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold">
-                                                                {{ $modKey === '12x36' ? 'Plantão 12x36' : ($modKey === '24x72' ? 'Plantão 24x72' : ($modKey === '6x1' ? 'Escala 6x1' : 'Padrão')) }}
+                                                                {{ match ($modKey) {
+                                                                    'standard' => 'Administrativa', 'continuous' => 'Horário corrido',
+                                                                    '12x36' => 'Plantão 12x36', '24x72' => 'Plantão 24x72',
+                                                                    '6x1' => 'Escala 6x1', 'shift_turn' => 'Turnos especiais', default => $modKey,
+                                                                } }}{{ $selectedProfileModel->isModalityAllowed($modKey) ? '' : ' · bloqueada' }}
                                                             </span>
                                                         @endforeach
                                                     </div>

@@ -8,6 +8,7 @@ use App\Enums\LaborRuleApprovalStatus;
 use App\Enums\LegalRegime;
 use App\Enums\UserRole;
 use App\Enums\WorkScheduleModality;
+use App\Models\ClosedPeriod;
 use App\Models\Company;
 use App\Models\Employee;
 use App\Models\Establishment;
@@ -17,6 +18,7 @@ use App\Models\User;
 use App\Models\WorkSchedule;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -552,6 +554,104 @@ class LaborRuleProfileManagementTest extends TestCase
         $currentProfile = $employee->getLaborRuleProfileForDate(Carbon::parse('2026-07-01'));
         $this->assertNotNull($currentProfile);
         $this->assertEquals($profileV2->id, $currentProfile->id);
+    }
+
+    public function test_new_profile_scenarios_never_preselect_special_modalities_and_advanced_errors_are_visible(): void
+    {
+        Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles')
+            ->call('openCreateModal')->assertSee('Hospitalar')->assertSee('Personalizado')
+            ->set('name', 'Regra do setor')->set('legal_reference', 'Ato de teste')
+            ->set('code', 'perfil-teste')->set('legal_regime', 'clt')
+            ->assertSet('allowed_modalities', ['standard'])
+            ->set('additional_percentage', 15)->call('save')
+            ->assertHasErrors('additional_percentage')->assertSeeHtml('<details open')
+            ->set('additional_percentage', 20)->call('save')->assertHasNoErrors();
+
+        $saved = LaborRuleProfile::where('code', 'perfil-teste')->sole();
+        $this->assertTrue($saved->isDraft());
+        $this->assertSame(['standard'], $saved->configuration['allowed_modalities']);
+        $this->assertFalse($saved->isModalityAllowed('24x72'));
+    }
+
+    public function test_edit_preserves_sparse_configuration_and_rechecks_draft_under_lock(): void
+    {
+        $config = ['holiday_treatment' => 'normal', 'legacy_option' => ['preservar'], 'allowed_modalities' => ['standard', '12x36']];
+        $draft = LaborRuleProfile::createMunicipalStatutoryProfile('Versão inicial', 'inicial', 'Ato fictício',
+            attributes: ['approval_status' => LaborRuleApprovalStatus::Draft, 'configuration' => $config]);
+
+        $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles')
+            ->call('openEditDraftModal', $draft->id)->set('name', 'Versão revisada')->call('save')->assertHasNoErrors();
+        $this->assertSame('Versão revisada', $draft->refresh()->name);
+        $this->assertSame($config, $draft->configuration);
+
+        $page->call('openEditDraftModal', $draft->id);
+        $draft->approve($this->adminUser);
+        $snapshot = $draft->refresh()->snapshot();
+        $page->set('effective_from', '2025-01-01')->set('name', 'Edição concorrente')->call('save')->assertHasErrors('approval');
+        $this->assertSame($snapshot, $draft->refresh()->snapshot());
+    }
+
+    public function test_version_preserves_previous_month_and_rejects_closed_or_retroactive_approval(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-12'));
+        $parent = LaborRuleProfile::createMunicipalStatutoryProfile('Versão anterior', 'anterior', 'Ato fictício');
+        $snapshot = $parent->snapshot();
+        $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles')
+            ->call('openCreateNextVersionModal', $parent->id)->assertSet('allowed_modalities', ['standard'])
+            ->set('effective_from', '2026-09-01')->call('save')->assertHasNoErrors();
+        $child = $parent->childVersions()->sole();
+        $this->assertSame('anterior-v2', $child->code);
+        $page->call('openApproveModal', $child->id)->call('confirmApproval')->assertHasErrors('approval');
+        $closed = ClosedPeriod::create([
+            'year' => 2026, 'month' => 10, 'status' => 'closed', 'closed_by' => $this->adminUser->id,
+            'closed_at' => now(), 'snapshot_version' => 1, 'policy_snapshot' => ['original' => true],
+        ]);
+        $page->call('openEditDraftModal', $child->id)->set('effective_from', '2026-10-13')
+            ->call('save')->assertHasNoErrors()
+            ->call('openApproveModal', $child->id)->call('confirmApproval')->assertHasErrors('approval');
+        $this->assertTrue($child->refresh()->isDraft());
+        $this->assertSame($snapshot, $parent->refresh()->snapshot());
+
+        $page->call('openEditDraftModal', $child->id)->set('effective_from', '2026-11-01')
+            ->set('allowed_modalities', ['standard', '12x36'])->call('save')->assertHasNoErrors()
+            ->call('openApproveModal', $child->id)->call('confirmApproval')->assertHasNoErrors();
+        $this->assertTrue($child->refresh()->isApproved());
+        $this->assertTrue($child->isModalityAllowed('12x36'));
+        $this->assertFalse($child->isModalityAllowed('24x72'));
+        $this->assertSame('2026-10-31', $parent->refresh()->effective_until->toDateString());
+        $this->assertSame($snapshot['configuration'], $parent->configuration);
+        $this->assertSame(['original' => true], $closed->refresh()->policy_snapshot);
+    }
+
+    public function test_profile_requests_recheck_permissions_after_mount(): void
+    {
+        $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles');
+        $this->actingAs($this->managerUser);
+        $page->call('openCreateModal')->assertForbidden();
+    }
+
+    public function test_legacy_review_flags_blocked_24x72_without_creating_or_reassigning_profiles(): void
+    {
+        $profile = LaborRuleProfile::createStandardCltProfile(['configuration' => ['allowed_modalities' => ['standard', '24x72']]]);
+        $this->schedule12x36->update(['modality' => WorkScheduleModality::TwentyFourBySeventyTwo]);
+        $employee = Employee::create([
+            'user_id' => $this->managerUser->id, 'sector_id' => $this->sector->id,
+            'cpf' => '11111111111', 'job_title' => 'Teste', 'contract_type' => 'CLT', 'workload' => '24x72',
+            'work_schedule_id' => $this->schedule12x36->id, 'labor_rule_profile_id' => $profile->id,
+            'legal_regime' => LegalRegime::CLT,
+        ]);
+
+        DB::enableQueryLog();
+        $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles');
+        $this->assertFalse(collect(DB::getQueryLog())->contains(fn ($q) => str_contains($q['query'], 'from "employees"')));
+        DB::disableQueryLog();
+        $page->call('openViewModal', $profile->id)->assertSee('bloqueada pelo perfil')->assertSee('Tolerâncias')
+            ->set('showViewModal', false)->set('showReview', true)->assertSee('não está autorizada');
+        $this->assertSame($profile->id, $employee->refresh()->labor_rule_profile_id);
+        $employee->update(['labor_rule_profile_id' => null, 'legal_regime' => LegalRegime::FederalStatutory]);
+        $page->call('$refresh')->assertSee('Sem perfil explícito');
+        $this->assertSame(1, LaborRuleProfile::count());
+        $this->assertNull($employee->refresh()->labor_rule_profile_id);
     }
 
     public function test_sector_manager_cannot_manage_labor_rule_profiles(): void

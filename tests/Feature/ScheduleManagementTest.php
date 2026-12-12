@@ -898,19 +898,119 @@ class ScheduleManagementTest extends TestCase
         )->sole();
     }
 
+    public function test_cycle_rolls_back_when_authorization_expires_during_rest(): void
+    {
+        $employee = $this->createEmployee('Ciclo noturno', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $profile = LaborRuleProfile::createMunicipalStatutoryProfile(
+            'Perfil temporário', 'ciclo-temporario', 'Fundamento fictício',
+            attributes: ['effective_until' => '2026-10-05'],
+        );
+        $employee->update(['labor_rule_profile_id' => $profile->id]);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h(['start_time' => '19:00', 'end_time' => '07:00']);
+        $generator = app(GenerateCyclicShiftsAction::class);
+
+        try {
+            $generator->execute($employee, $schedule, '2026-10-05', '2026-10-05', '2026-10-07', includeOffDays: true);
+            $this->fail('O plantão sem autorização não pode ser gerado.');
+        } catch (ValidationException $exception) {
+            $this->assertStringContainsString('07/10/2026', $exception->errors()['work_schedule_id'][0]);
+        }
+
+        $this->assertSame(0, $employee->shiftAssignments()->count());
+        $shift = $generator->execute($employee, $schedule, '2026-10-05', '2026-10-05', '2026-10-06')->sole();
+        $this->assertTrue($shift->crosses_midnight);
+    }
+
+    public function test_24x72_rechecks_assignment_changes_and_swap_uses_the_same_date(): void
+    {
+        $owner = $this->createEmployee('Titular de ciclo', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $replacement = $this->createEmployee('Substituto de ciclo', $this->sectorA, LegalRegime::MunicipalStatutory);
+        $allowed = LaborRuleProfile::createMunicipalStatutoryProfile('Plantões', 'plantoes', 'Norma fictícia');
+        $restricted = LaborRuleProfile::createMunicipalStatutoryProfile('Administrativo', 'adm', 'Norma fictícia', ['allowed_modalities' => ['standard']]);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift24h([]);
+        foreach ([$owner, $replacement] as $employee) {
+            $employee->assignLaborRuleProfile($allowed, '2026-10-01', '2026-10-04');
+            $employee->assignLaborRuleProfile($restricted, '2026-10-05');
+        }
+
+        $generator = app(GenerateCyclicShiftsAction::class);
+        try {
+            $generator->execute($owner, $schedule, '2026-10-01', '2026-10-01', '2026-10-09');
+            $this->fail('O segundo vínculo não permite 24×72.');
+        } catch (ValidationException $exception) {
+            $this->assertStringContainsString('05/10/2026', $exception->getMessage());
+        }
+        $this->assertSame(0, $owner->shiftAssignments()->count());
+
+        $owner->laborRuleProfileAssignments()->where('labor_rule_profile_id', $restricted->id)
+            ->update(['labor_rule_profile_id' => $allowed->id]);
+        $shifts = $generator->execute($owner, $schedule, '2026-10-01', '2026-10-01', '2026-10-09');
+        $this->assertCount(3, $shifts);
+        $this->assertSwapRejected($shifts[1], $replacement, 'não está autorizada');
+    }
+
+    public function test_cycle_does_not_write_into_a_closed_next_month(): void
+    {
+        $owner = $this->createEmployee('Titular da virada', $this->sectorA, LegalRegime::MunicipalStatutory);
+        LaborRuleProfile::createMunicipalStatutoryProfile('Plantões', 'plantoes', 'Norma fictícia');
+        ClosedPeriod::create([
+            'year' => 2026, 'month' => 11, 'status' => 'closed',
+            'snapshot_version' => 1, 'closed_by' => $this->adminUser->id, 'closed_at' => now(),
+        ]);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift24h([]);
+        try {
+            $this->plannedShift($owner, $schedule, '2026-10-31');
+            $this->fail('A competência seguinte está fechada.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('period', $exception->errors());
+        }
+        $this->assertSame(0, $owner->shiftAssignments()->count());
+    }
+
+    public function test_cycle_does_not_reuse_an_expired_standard_profile(): void
+    {
+        $owner = $this->createEmployee('Titular CLT temporário', $this->sectorA);
+        LaborRuleProfile::createStandardCltProfile(['effective_until' => '2026-10-01']);
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+
+        try {
+            app(GenerateCyclicShiftsAction::class)->execute($owner, $schedule, '2026-10-01', '2026-10-01', '2026-10-03');
+            $this->fail('O padrão vencido não pode ser usado novamente.');
+        } catch (ValidationException $exception) {
+            $this->assertStringContainsString('03/10/2026', $exception->getMessage());
+        }
+
+        $this->assertSame(0, $owner->shiftAssignments()->count());
+    }
+
+    public function test_cycle_reads_profiles_and_existing_shifts_in_batches(): void
+    {
+        $owner = $this->createEmployee('Titular mensal', $this->sectorA);
+        LaborRuleProfile::createStandardCltProfile();
+        $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
+        DB::enableQueryLog();
+        $shifts = app(GenerateCyclicShiftsAction::class)->execute($owner, $schedule, '2026-10-01', '2026-10-01', '2026-10-31');
+        $reads = collect(DB::getQueryLog())->filter(fn ($query) => str_starts_with($query['query'], 'select'));
+        DB::disableQueryLog();
+
+        $this->assertCount(16, $shifts);
+        $this->assertLessThan(15, $reads->count());
+    }
+
     public function test_swap_rechecks_both_profiles_on_the_day_of_the_12x36_shift(): void
     {
         $this->travelTo(Carbon::parse('2026-10-05'));
         $owner = $this->createEmployee('Titular diurno', $this->sectorA, LegalRegime::MunicipalStatutory);
         $replacement = $this->createEmployee('Substituto diurno', $this->sectorA, LegalRegime::MunicipalStatutory);
-        LaborRuleProfile::createMunicipalStatutoryProfile(
+        $temporary = LaborRuleProfile::createMunicipalStatutoryProfile(
             'Perfil temporário', 'temporario', 'Fundamento fictício',
-            attributes: ['effective_until' => '2026-10-06'],
         );
         $schedule = app(ConfigureWorkScheduleAction::class)->createShift12h([]);
         $shift = app(GenerateCyclicShiftsAction::class)->execute(
             $owner, $schedule, '2026-10-05', '2026-10-05', '2026-10-07', assignedBy: $this->adminUser,
         )->last();
+        // Simula plantão já gerado antes do encerramento da vigência.
+        $temporary->update(['effective_until' => '2026-10-06']);
         $this->assertSame('2026-10-07', $shift->start_at_local->toDateString());
         $this->assertNull($schedule->modalityAuthorizationErrorFor($owner, today()));
         $this->assertNotNull($schedule->modalityAuthorizationErrorFor($owner, $shift->start_at_local));

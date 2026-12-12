@@ -5,16 +5,21 @@ namespace App\Domain\WorkSchedule\Actions;
 use App\Domain\Calendar\Services\WorkCalendarService;
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Actions\ResolveEffectiveJourneySequenceAction;
+use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\WorkSchedule\Services\FlexibleShiftService;
+use App\Enums\LegalRegime;
 use App\Enums\ShiftOrigin;
 use App\Enums\ShiftStatus;
 use App\Enums\ShiftType;
 use App\Enums\WorkScheduleModality;
+use App\Models\CalendarEvent;
 use App\Models\ClosedPeriod;
 use App\Models\Employee;
 use App\Models\Establishment;
+use App\Models\LaborRuleProfile;
 use App\Models\PunchEvent;
 use App\Models\ShiftAssignment;
+use App\Models\TreatmentEvent;
 use App\Models\User;
 use App\Models\WorkSchedule;
 use Carbon\Carbon;
@@ -100,14 +105,6 @@ class GenerateCyclicShiftsAction
             ]);
         }
 
-        // 3. Validação de autorização normativa da escala especial para o vínculo.
-        if ($authorizationError = $schedule->modalityAuthorizationErrorFor($employee, $start)) {
-            throw ValidationException::withMessages([
-                'work_schedule_id' => [$authorizationError],
-            ]);
-        }
-
-        $establishment = $employee->sector?->establishment ?? Establishment::first();
         $calendarService = app(WorkCalendarService::class);
 
         return DB::transaction(function () use (
@@ -119,9 +116,49 @@ class GenerateCyclicShiftsAction
             $tz,
             $assignedBy,
             $includeOffDays,
-            $establishment,
             $calendarService
         ) {
+            $originalSector = $employee->sector_id;
+            $employee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
+            if ($assignedBy && $originalSector !== $employee->sector_id) {
+                app(SectorScopeService::class)->authorizeEmployee($assignedBy, $employee);
+            }
+            $establishment = $employee->sector?->establishment ?? Establishment::first();
+            $changes = $schedule->modality->requiresSpecialAuthorization()
+                ? $this->authorizationChanges($employee, $start, $end)
+                : [];
+            $this->assertAuthorized($employee, $schedule, $start);
+
+            $existingShifts = ShiftAssignment::where('employee_id', $employee->id)
+                ->whereBetween('start_at_utc', [$start->copy()->utc(), $end->copy()->utc()])
+                ->orderBy('id')->lockForUpdate()->get()
+                ->groupBy(fn (ShiftAssignment $shift) => $shift->start_at_utc->toDateTimeString());
+
+            $calendarEvents = in_array($schedule->modality, [WorkScheduleModality::TwentyFourBySeventyTwo, WorkScheduleModality::SixByOne], true)
+                ? collect()
+                : CalendarEvent::applicableTo($establishment)
+                    ->whereBetween('event_date', [$start->toDateString(), $end->toDateTimeString()])->get()
+                    ->groupBy(fn (CalendarEvent $event) => $event->event_date->toDateString());
+
+            $punches = $treatments = collect();
+            if ($schedule->modality === WorkScheduleModality::FlexibleTwelveByThirtySix || ! empty($schedule->cycle_data['is_flexible'])) {
+                $punches = PunchEvent::where(function ($query) use ($employee) {
+                    $query->where('employee_id', $employee->id);
+                    if ($employee->user_id) {
+                        $query->orWhere('user_id', $employee->user_id);
+                    }
+                })->whereBetween('occurred_at_local', [$start, $end])->orderBy('occurred_at_local')->get()
+                    ->groupBy(fn (PunchEvent $punch) => substr((string) $punch->occurred_at_local, 0, 10));
+
+                if ($punches->isNotEmpty()) {
+                    $treatments = TreatmentEvent::where(fn ($q) => $q->where('employee_id', $employee->id)
+                        ->orWhere('employment_id', $employee->id))
+                        ->where('status', TreatmentEventStatus::Approved)
+                        ->whereBetween('effective_at', [$start, $end])->get()
+                        ->groupBy(fn (TreatmentEvent $event) => $event->effective_at->toDateString());
+                }
+            }
+
             $generatedShifts = collect();
             $currentDay = $start->copy();
 
@@ -134,7 +171,9 @@ class GenerateCyclicShiftsAction
                 })
                 ->first();
 
+            $needsCheck = false;
             while ($currentDay->lte($end)) {
+                $needsCheck = $needsCheck || isset($changes[$currentDay->toDateString()]);
                 $dayShifts = $this->resolveShiftsForDay(
                     employee: $employee,
                     schedule: $schedule,
@@ -144,6 +183,9 @@ class GenerateCyclicShiftsAction
                     includeOffDays: $includeOffDays,
                     calendarService: $calendarService,
                     establishment: $establishment,
+                    calendarEvents: $calendarEvents->get($currentDay->toDateString(), collect()),
+                    punchesOnDay: $punches->get($currentDay->toDateString(), collect()),
+                    approvedTreatments: $treatments->get($currentDay->toDateString(), collect()),
                 );
 
                 foreach ($dayShifts as $shiftData) {
@@ -152,18 +194,24 @@ class GenerateCyclicShiftsAction
                     $startUtc = $shiftData['start_at_local']->copy()->setTimezone('UTC');
                     $endUtc = $shiftData['end_at_local']->copy()->setTimezone('UTC');
 
-                    $existing = ShiftAssignment::where('employee_id', $employee->id)
-                        ->where('start_at_utc', $startUtc)
-                        ->first();
+                    $existing = $existingShifts->get($startUtc->toDateTimeString())?->first();
+                    if ($existing && in_array($existing->origin, [ShiftOrigin::ManualAssignment, ShiftOrigin::Swap, ShiftOrigin::Extraordinary], true)) {
+                        $generatedShifts->push($existing);
+
+                        continue;
+                    }
+
+                    if ($needsCheck && ! $shiftData['is_day_off']) {
+                        $this->assertAuthorized($employee, $schedule, $shiftData['start_at_local']);
+                        $needsCheck = false;
+                    }
+
+                    $lastDay = $shiftData['end_at_local']->copy()->subSecond();
+                    if ($lastDay->format('Y-m') > $end->format('Y-m') && ClosedPeriod::isClosed($lastDay->year, $lastDay->month)) {
+                        throw ValidationException::withMessages(['period' => "O plantão termina em competência fechada ({$lastDay->format('m/Y')})."]);
+                    }
 
                     if ($existing) {
-                        // Preserva plantões manuais, extraordinários ou trocas
-                        if (in_array($existing->origin, [ShiftOrigin::ManualAssignment, ShiftOrigin::Swap, ShiftOrigin::Extraordinary])) {
-                            $generatedShifts->push($existing);
-
-                            continue;
-                        }
-
                         // Se for gerado de ciclo prévio, atualiza dados sem duplicar
                         $existing->update([
                             'work_schedule_id' => $schedule->id,
@@ -221,6 +269,56 @@ class GenerateCyclicShiftsAction
         });
     }
 
+    private function assertAuthorized(Employee $employee, WorkSchedule $schedule, CarbonInterface $date): void
+    {
+        if ($error = $schedule->modalityAuthorizationErrorFor($employee, $date)) {
+            throw ValidationException::withMessages(['work_schedule_id' => "Em {$date->format('d/m/Y')}: {$error}"]);
+        }
+
+        // O firstOrCreate dos padrões pode devolver um registro já vencido ou revogado.
+        if ($schedule->modality->requiresSpecialAuthorization()
+            && in_array($employee->legal_regime, [LegalRegime::CLT, LegalRegime::FederalStatutory], true)) {
+            $profile = $employee->getLaborRuleProfileForDate($date);
+            if (! $profile || ! $employee->isProfileCompatible($profile, $date)) {
+                throw ValidationException::withMessages(['work_schedule_id' => "Em {$date->format('d/m/Y')}, confira a aprovação, a vigência e o ente do perfil normativo."]);
+            }
+        }
+    }
+
+    /**
+     * Revalidar no primeiro plantão após cada mudança, mesmo se a mudança cair na folga.
+     * Inclui os perfis do regime usados na ausência de vínculo explícito.
+     *
+     * @return array<string, true>
+     */
+    private function authorizationChanges(Employee $employee, CarbonInterface $start, CarbonInterface $end): array
+    {
+        $duringCycle = fn ($query) => $query
+            ->where('effective_from', '<=', $end->toDateTimeString())
+            ->where(fn ($q) => $q->whereNull('effective_until')->orWhere('effective_until', '>=', $start->toDateString()))
+            ->sharedLock();
+
+        $employee->load([
+            'laborRuleProfile' => fn ($query) => $query->sharedLock(),
+            'laborRuleProfileAssignments' => fn ($query) => $duringCycle($query)
+                ->with(['laborRuleProfile' => fn ($profiles) => $profiles->sharedLock()]),
+        ]);
+
+        $profiles = $duringCycle(LaborRuleProfile::approved()->where('legal_regime', $employee->legal_regime))
+            ->get(['effective_from', 'effective_until']);
+
+        $changes = [];
+        foreach ($profiles->concat($employee->laborRuleProfileAssignments) as $period) {
+            $changes[$period->effective_from->toDateString()] = true;
+            if ($period->effective_until) {
+                $changes[$period->effective_until->copy()->addDay()->toDateString()] = true;
+            }
+        }
+        unset($changes[$start->toDateString()]);
+
+        return $changes;
+    }
+
     /**
      * Resolve os parâmetros de plantão para um dia específico dentro do ciclo.
      */
@@ -233,6 +331,9 @@ class GenerateCyclicShiftsAction
         bool $includeOffDays,
         WorkCalendarService $calendarService,
         ?Establishment $establishment,
+        Collection $calendarEvents,
+        Collection $punchesOnDay,
+        Collection $approvedTreatments,
     ): array {
         $modality = $schedule->modality ?? WorkScheduleModality::FixedWeekly;
         $diffDays = (int) $anchor->diffInDays($targetDate, false);
@@ -250,23 +351,13 @@ class GenerateCyclicShiftsAction
                 $endTime = $schedule->cycle_data['day_end_time'] ?? $schedule->cycle_data['end_time'] ?? '19:00';
 
                 if ($isFlexible) {
-                    $punchesOnDay = PunchEvent::where(function ($q) use ($employee) {
-                        $q->where('employee_id', $employee->id);
-                        if ($employee->user_id) {
-                            $q->orWhere('user_id', $employee->user_id);
-                        }
-                    })
-                        ->where('occurred_at_local', '>=', $targetDate->copy()->startOfDay())
-                        ->where('occurred_at_local', '<', $targetDate->copy()->addDay()->startOfDay())
-                        ->orderBy('occurred_at_local', 'asc')
-                        ->get();
-
                     if ($punchesOnDay->isNotEmpty()) {
                         $flexService = app(FlexibleShiftService::class);
                         $resolvedSequence = app(ResolveEffectiveJourneySequenceAction::class)->execute(
                             employee: $employee,
                             date: $targetDate,
                             rawPunches: $punchesOnDay,
+                            approvedTreatments: $approvedTreatments,
                             establishment: $establishment
                         );
                         $recognizedTurn = $flexService->classifyTurn($resolvedSequence, $schedule, $tz);
@@ -299,7 +390,7 @@ class GenerateCyclicShiftsAction
                     $crossesMidnight = false;
                 }
 
-                $calendarDay = $calendarService->resolveDay($targetDate, $establishment, 720);
+                $calendarDay = $calendarService->resolveDay($targetDate, $establishment, 720, prefetchedEvents: $calendarEvents);
                 $calendarNotes = [];
                 foreach ($calendarDay->appliedEvents as $ev) {
                     $calendarNotes[] = "Calendário: {$ev->name} ({$ev->type->label()})";
@@ -454,7 +545,7 @@ class GenerateCyclicShiftsAction
             $endLocal = $targetDate->copy()->setTime((int) $endH, (int) $endM, 0);
 
             // Verificar se há feriado/recesso no calendário laboral
-            $calendarDay = $calendarService->resolveDay($targetDate, $establishment, $expectedMinutes);
+            $calendarDay = $calendarService->resolveDay($targetDate, $establishment, $expectedMinutes, prefetchedEvents: $calendarEvents);
             $calendarNotes = [];
             foreach ($calendarDay->appliedEvents as $ev) {
                 $calendarNotes[] = "{$ev->name} ({$ev->type->label()})";
