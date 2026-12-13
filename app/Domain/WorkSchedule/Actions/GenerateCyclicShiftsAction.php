@@ -14,6 +14,7 @@ use App\Enums\ShiftType;
 use App\Enums\WorkScheduleModality;
 use App\Models\CalendarEvent;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\Establishment;
 use App\Models\LaborRuleProfile;
@@ -118,8 +119,24 @@ class GenerateCyclicShiftsAction
             $includeOffDays,
             $calendarService
         ) {
+            Company::query()->sharedLock()->first(['id']);
             $originalSector = $employee->sector_id;
             $employee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
+            $closedPeriod = ClosedPeriod::where('status', 'closed')
+                ->whereRaw('year * 100 + month between ? and ?', [
+                    (int) $start->format('Ym'),
+                    (int) $end->format('Ym'),
+                ])
+                ->orderBy('year')
+                ->orderBy('month')
+                ->sharedLock()
+                ->first(['year', 'month']);
+            if ($closedPeriod !== null) {
+                $monthLabel = sprintf('%02d/%04d', $closedPeriod->month, $closedPeriod->year);
+                throw ValidationException::withMessages([
+                    'period' => ["Não é permitido gerar ou alterar plantões para a competência já fechada ({$monthLabel})."],
+                ]);
+            }
             if ($assignedBy && $originalSector !== $employee->sector_id) {
                 app(SectorScopeService::class)->authorizeEmployee($assignedBy, $employee);
             }

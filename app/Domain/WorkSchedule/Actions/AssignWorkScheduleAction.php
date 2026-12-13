@@ -4,6 +4,7 @@ namespace App\Domain\WorkSchedule\Actions;
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\User;
 use App\Models\WorkSchedule;
@@ -63,7 +64,17 @@ class AssignWorkScheduleAction
             ]);
         }
 
-        return DB::transaction(function () use ($employee, $schedule, $from, $until, $reason, $assignedBy, $notes) {
+        return DB::transaction(function () use ($employee, $schedule, $from, $until, $reason, $assignedBy, $notes, $targetYear, $targetMonth) {
+            Company::query()->sharedLock()->first(['id']);
+            $lockedEmployee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
+
+            if (ClosedPeriod::isClosed($targetYear, $targetMonth)) {
+                $formattedMonth = sprintf('%02d/%04d', $targetMonth, $targetYear);
+                throw ValidationException::withMessages([
+                    'effective_from' => ["Não é permitido atribuir ou alterar escala com vigência em competência já fechada ({$formattedMonth})."],
+                ]);
+            }
+
             $fromStr = $from->format('Y-m-d');
             $untilStr = $until?->format('Y-m-d');
 
@@ -128,7 +139,9 @@ class AssignWorkScheduleAction
             // 5. Se a nova atribuição é a atualmente vigente, atualiza o campo legado em employees
             $todayStr = Carbon::today()->format('Y-m-d');
             if ($fromStr <= $todayStr && ($untilStr === null || $untilStr >= $todayStr)) {
-                $employee->update(['work_schedule_id' => $schedule->id]);
+                $lockedEmployee->update(['work_schedule_id' => $schedule->id]);
+                $employee->work_schedule_id = $schedule->id;
+                $employee->setRelation('workSchedule', $schedule);
             }
 
             return $assignment;

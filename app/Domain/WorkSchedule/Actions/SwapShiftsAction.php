@@ -8,6 +8,7 @@ use App\Enums\ShiftStatus;
 use App\Enums\ShiftType;
 use App\Enums\WorkScheduleModality;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\ShiftAssignment;
@@ -34,6 +35,7 @@ class SwapShiftsAction
         ?ShiftAssignment $replacementShift = null,
     ): ShiftAssignment {
         return DB::transaction(function () use ($originalShift, $replacementEmployee, $reason, $assignedBy, $replacementShift) {
+            Company::query()->sharedLock()->first(['id']);
             $actor = User::withTrashed()->sharedLock()->findOrFail($assignedBy->getKey());
             $this->scope->authorizeSchedules($actor);
 

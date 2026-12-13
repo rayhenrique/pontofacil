@@ -287,7 +287,7 @@ class WorkTimeSettlementService
 
         $notes = [];
         $toleratedMinutes = 0;
-        $justifiedMinutes = 0;
+        $justifiedMinutes = $apuracao->justifiedMinutes;
         $compensableOvertime = 0;
         $remunerableOvertime = 0;
         $compensableDeficit = 0;
@@ -315,7 +315,7 @@ class WorkTimeSettlementService
         }
 
         $grossDeficit = $apuracao->grossLateMinutes + $apuracao->grossEarlyLeaveMinutes + $apuracao->grossAbsenceMinutes;
-        $hasDifferences = ($apuracao->grossOvertimeMinutes > 0) || ($grossDeficit > 0) || ($apuracao->grossDifferenceMinutes !== 0);
+        $hasDifferences = ($apuracao->grossOvertimeMinutes > 0) || ($grossDeficit > 0) || ($apuracao->grossDifferenceMinutes + $justifiedMinutes !== 0);
 
         // Caso 2: Servidor Estatutário sem Parametrização Normativa Específica
         // O PontoFácil NÃO aplica regras privadas da CLT (como banco semestral de acordo tácito) a estatutários.
@@ -593,7 +593,7 @@ class WorkTimeSettlementService
     /**
      * Verifica se a política possui fundamentação jurídica compatível com servidor estatutário.
      */
-    protected function hasStatutoryLegalBasis(WorkTimeSettlementPolicy $policy): bool
+    public function hasStatutoryLegalBasis(WorkTimeSettlementPolicy $policy): bool
     {
         if (! $policy->isApproved()) {
             return false;

@@ -4,11 +4,16 @@ namespace App\Domain\PTRP\Actions;
 
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
+use App\Domain\PTRP\Enums\TreatmentEventType;
+use App\Domain\PTRP\Services\OccurrenceConflictService;
 use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
+use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\TreatmentEvent;
 use App\Models\User;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class ApproveTreatmentEventAction
@@ -18,6 +23,23 @@ class ApproveTreatmentEventAction
         User $approvedBy,
         ?string $note = null,
     ): TreatmentEvent {
+        return DB::transaction(function () use ($event, $approvedBy, $note) {
+            Company::query()->sharedLock()->first(['id']);
+            $employeeId = $event->employee_id ?? $event->employment_id;
+            if ($employeeId !== null) {
+                Employee::whereKey($employeeId)->lockForUpdate()->first(['id']);
+            }
+            $lockedEvent = TreatmentEvent::whereKey($event->id)->lockForUpdate()->firstOrFail();
+
+            $approved = $this->approve($lockedEvent, $approvedBy, $note);
+            $event->refresh();
+
+            return $approved;
+        });
+    }
+
+    private function approve(TreatmentEvent $event, User $approvedBy, ?string $note): TreatmentEvent
+    {
         if ($event->status !== TreatmentEventStatus::Pending) {
             throw new \DomainException('Somente solicitações pendentes podem ser aprovadas.');
         }
@@ -52,6 +74,15 @@ class ApproveTreatmentEventAction
             throw new \DomainException('O colaborador não possui permissão para aprovar a própria solicitação.');
         }
         // Se for Admin (Coordenação de RH): Poder Total! O Admin pode aprovar qualquer solicitação (visão global, ausência do gestor, férias, solicitações do próprio gestor).
+
+        if (in_array($event->type, [TreatmentEventType::AbsenceJustified, TreatmentEventType::AbsenceAdded, TreatmentEventType::ClassificationOverride], true)
+            && app(OccurrenceConflictService::class)->overlapping(
+                $event->employee_id ?? $event->employment_id,
+                $event->effective_at->copy()->startOfDay()->toDateTimeString(),
+                $event->effective_at->copy()->addDay()->startOfDay()->toDateTimeString(),
+            )->where('status', TreatmentEventStatus::Approved)->exists()) {
+            throw new \DomainException('Concilie a ocorrência integral aprovada antes de aplicar o tratamento.');
+        }
 
         $event->update([
             'status' => TreatmentEventStatus::Approved,

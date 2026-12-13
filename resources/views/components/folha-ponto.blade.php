@@ -1059,11 +1059,22 @@ new #[Layout('layouts.app')] #[Title('Folha de Ponto de Funcionário')] class ex
                 $row['observation'] = $isSun ? 'Descanso Semanal Remunerado' : 'Folga da escala';
             } else {
                 // Dia de trabalho previsto sem registro efetivo
+                $dayOccurrence = is_array($dayCalc['occurrence'] ?? null) ? $dayCalc['occurrence'] : null;
                 $justified = $dayTreatments->first(fn ($t) => ($t->type === TreatmentEventType::AbsenceJustified || ($t->type?->value ?? '') === 'absence_justified') && (($t->status === TreatmentEventStatus::Approved) || ($t->status?->value ?? '') === 'approved'));
                 $pending = $dayTreatments->first(fn ($t) => ($t->status === TreatmentEventStatus::Pending) || ($t->status?->value ?? '') === 'pending');
                 $rejected = $dayTreatments->first(fn ($t) => ($t->status === TreatmentEventStatus::Rejected) || ($t->status?->value ?? '') === 'rejected');
 
-                if ($justified) {
+                if ($dayOccurrence !== null) {
+                    $occLabel = (string) ($dayOccurrence['label'] ?? ($dayOccurrence['vacation'] ? 'Férias' : 'Ocorrência'));
+                    $rubrica = ! empty($dayOccurrence['vacation'])
+                        ? 'FÉRIAS'
+                        : (($dayOccurrence['effect'] ?? null) === 'suspend' ? 'LICENÇA' : 'JUSTIFICADA');
+                    $row['entr1'] = '--:--';
+                    $row['saida1'] = '--:--';
+                    $row['rubrica1'] = $rubrica;
+                    $row['rubrica2'] = $rubrica;
+                    $row['observation'] = $occLabel;
+                } elseif ($justified) {
                     $safeJustifiedReason = $this->resolveVisibleTreatmentReason($justified);
                     $row['entr1'] = '--:--';
                     $row['saida1'] = '--:--';

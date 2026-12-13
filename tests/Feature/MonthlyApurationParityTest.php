@@ -234,6 +234,61 @@ class MonthlyApurationParityTest extends TestCase
         }
 
         $this->assertParity(collect([$emp]), 2026, 10);
+        $batch = app(MonthlyJourneyBatchService::class)->forCompetence(collect([$emp]), 2026, 10);
+        DB::enableQueryLog();
+        foreach ([5, 7, 9, 11, 13, 15] as $day) {
+            $batch->journeyFor($emp, Carbon::create(2026, 10, $day), forReport: true);
+        }
+        $queries = collect(DB::getQueryLog())->filter(fn (array $query) => str_contains($query['query'], 'shift_assignments'));
+        DB::disableQueryLog();
+        $this->assertLessThanOrEqual(1, $queries->count());
+    }
+
+    public function test_open_report_preserves_individual_values_for_empty_days_different_schedules_and_punches(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-15'));
+        $schedule = $this->administrativeSchedule();
+        $employees = collect();
+        foreach (['Sem movimento', 'Mesma escala', 'Com batidas', 'Sem escala'] as $name) {
+            $employee = $this->createEmployee($name);
+            if ($name !== 'Sem escala') {
+                $this->assign($employee, $schedule);
+            }
+            if ($name === 'Com batidas') {
+                $this->addPunch($employee, '2026-10-05 08:00:00', 'in');
+                $this->addPunch($employee, '2026-10-05 12:00:00', 'out');
+            }
+            $employees->push($employee);
+        }
+
+        $reports = app(MonthlyAttendanceReportService::class);
+        $rows = collect($reports->getReportData(2026, 10, $this->admin)['rows'])->keyBy('employee_id');
+        foreach ($employees as $employee) {
+            $single = $reports->getReportData(2026, 10, $this->admin, ['employee_id' => $employee->id]);
+            $this->assertSame($single['rows'][0], $rows[$employee->id]);
+        }
+        $this->assertSame([0, 0, 240, 0], $rows->sortKeys()->pluck('worked_minutes')->all());
+        $this->assertSame(0, $rows[$employees->last()->id]['scheduled_minutes']);
+    }
+
+    public function test_batch_respects_dated_municipal_profiles_and_ambiguous_fallback(): void
+    {
+        $first = LaborRuleProfile::createMunicipalStatutoryProfile('Inicial', 'INICIAL', 'Lei 1');
+        $second = LaborRuleProfile::createMunicipalStatutoryProfile('Atual', 'ATUAL', 'Lei 2');
+        $assigned = $this->createEmployee('Com vigência', LegalRegime::MunicipalStatutory);
+        $unassigned = $this->createEmployee('Sem vigência', LegalRegime::MunicipalStatutory);
+        $assigned->laborRuleProfileAssignments()->createMany([
+            ['labor_rule_profile_id' => $first->id, 'effective_from' => '2026-01-01', 'effective_until' => '2026-10-15'],
+            ['labor_rule_profile_id' => $second->id, 'effective_from' => '2026-10-16'],
+        ]);
+        $batch = app(MonthlyJourneyBatchService::class)->forCompetence(collect([$assigned, $unassigned]), 2026, 10);
+        foreach ([15 => $first, 16 => $second] as $day => $profile) {
+            $date = Carbon::create(2026, 10, $day);
+            $this->assertSame($profile->id, $assigned->getLaborRuleProfileForDate($date)?->id);
+            $this->assertSame($profile->id, $batch->journeyFor($assigned, $date, forReport: true)->laborRuleProfileId);
+            $this->assertNull($unassigned->getLaborRuleProfileForDate($date));
+            $this->assertNull($batch->journeyFor($unassigned, $date, forReport: true)->laborRuleProfileId);
+        }
     }
 
     public function test_parity_24x72_shifts(): void

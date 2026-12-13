@@ -593,6 +593,11 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
                                 @else
                                     <span class="text-gray-400">00h00m</span>
                                 @endif
+                                @if (($r['coverage_known'] ?? false) && ($r['justified_minutes'] ?? 0) > 0)
+                                    <div class="text-[10px] font-normal text-gray-500 dark:text-gray-400">
+                                        Just.: {{ $this->formatMinutes((int) $r['justified_minutes']) }} • Func.: {{ $this->formatMinutes((int) ($r['functional_balance_minutes'] ?? $r['balance_minutes']), true) }}
+                                    </div>
+                                @endif
                             </td>
 
                             <td class="py-3 px-2.5 text-right font-mono text-gray-600 dark:text-gray-400">

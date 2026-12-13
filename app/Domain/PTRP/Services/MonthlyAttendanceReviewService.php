@@ -10,6 +10,7 @@ use App\Enums\UserRole;
 use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
 use App\Models\Employee;
+use App\Models\EmployeeOccurrence;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\Sector;
 use App\Models\ShiftAssignment;
@@ -503,9 +504,20 @@ class MonthlyAttendanceReviewService
                 'department' => $employee->sector?->name ?? 'Sem setor',
                 'schedule_name' => 'Histórico indisponível',
                 'schedule_code' => null,
+                'original_scheduled_minutes' => 0,
                 'scheduled_minutes' => 0,
+                'suspended_minutes' => 0,
+                'compensated_minutes' => 0,
                 'worked_minutes' => 0,
+                'justified_minutes' => null,
+                'coverage_known' => false,
+                'absence_minutes' => 0,
                 'balance_minutes' => 0,
+                'gross_balance_minutes' => 0,
+                'functional_balance_minutes' => null,
+                'approved_occurrences_count' => 0,
+                'pending_occurrences_count' => 0,
+                'occurrence_conflict_count' => 0,
                 'occurrences' => ['Histórico da competência indisponível para este servidor.'],
                 'occurrences_count' => 1,
                 'has_unresolved_occurrences' => true,
@@ -522,6 +534,7 @@ class MonthlyAttendanceReviewService
         $empSnapshot = $snapshot?->employee_snapshot ?? [];
         $schedSnapshot = $snapshot?->schedule_snapshot ?? [];
         $summary = $this->summarizeClosedJourneys($snapshot->journey_snapshot ?? [], $review);
+        $approvedOccurrencesCount = is_array($snapshot->occurrence_snapshot) ? count($snapshot->occurrence_snapshot) : 0;
 
         // Ausência de conferência registrada não significa conferência aprovada.
         $status = $review?->status ?? AttendanceReviewStatus::Pending;
@@ -538,6 +551,9 @@ class MonthlyAttendanceReviewService
             'schedule_name' => $schedSnapshot['name'] ?? 'Sem escala',
             'schedule_code' => $schedSnapshot['code'] ?? null,
             ...$summary,
+            'approved_occurrences_count' => $approvedOccurrencesCount,
+            'pending_occurrences_count' => 0,
+            'occurrence_conflict_count' => 0,
             'has_unresolved_occurrences' => $hasUnresolved,
             'status' => $status,
             'reviewed_by_name' => $review?->reviewer?->name ?? $closedPeriod->closer?->name ?? 'Sistema / RH',
@@ -553,14 +569,24 @@ class MonthlyAttendanceReviewService
     public function summarizeClosedJourneys(array $journeys, ?MonthlyAttendanceReview $review): array
     {
         $summary = array_fill_keys([
-            'scheduled_minutes', 'worked_minutes', 'absence_minutes', 'delay_minutes',
-            'night_minutes', 'positive_minutes', 'negative_minutes',
+            'original_scheduled_minutes', 'scheduled_minutes', 'worked_minutes', 'absence_minutes', 'delay_minutes',
+            'night_minutes', 'positive_minutes', 'negative_minutes', 'compensated_minutes',
         ], 0);
+        $justifiedMinutes = 0;
+        $coverageKnown = $journeys !== [];
         $hasIncomplete = false;
 
         foreach ($journeys as $journey) {
-            $summary['scheduled_minutes'] += (int) ($journey['scheduled_minutes'] ?? $journey['scheduledMinutes'] ?? 0);
+            if (! is_array($journey)) {
+                $coverageKnown = false;
+
+                continue;
+            }
+            $scheduled = (int) ($journey['scheduled_minutes'] ?? $journey['scheduledMinutes'] ?? 0);
+            $summary['original_scheduled_minutes'] += (int) ($journey['original_scheduled_minutes'] ?? $scheduled);
+            $summary['scheduled_minutes'] += $scheduled;
             $summary['worked_minutes'] += (int) ($journey['worked_minutes'] ?? $journey['workedMinutes'] ?? 0);
+            $summary['compensated_minutes'] += (int) ($journey['compensated_minutes'] ?? $journey['compensatedMinutes'] ?? 0);
             $summary['absence_minutes'] += (int) ($journey['absence_minutes'] ?? $journey['absenceMinutes'] ?? 0);
             $summary['delay_minutes'] += (int) ($journey['late_minutes'] ?? $journey['delay_minutes'] ?? $journey['delayMinutes'] ?? 0);
             $summary['night_minutes'] += (int) ($journey['physical_night_minutes'] ?? $journey['night_shift_minutes'] ?? $journey['nightMinutes'] ?? 0);
@@ -568,6 +594,12 @@ class MonthlyAttendanceReviewService
             $summary['positive_minutes'] += max(0, $difference);
             $summary['negative_minutes'] += min(0, $difference);
             $hasIncomplete = $hasIncomplete || ! empty($journey['is_incomplete'] ?? $journey['isIncomplete'] ?? false);
+
+            if (array_key_exists('coverage_version', $journey)) {
+                $justifiedMinutes += (int) ($journey['justified_minutes'] ?? 0);
+            } else {
+                $coverageKnown = false;
+            }
         }
 
         $occurrences = [];
@@ -578,9 +610,18 @@ class MonthlyAttendanceReviewService
             $occurrences[] = 'Aguardando conferência.';
         }
 
+        $balanceMinutes = $summary['worked_minutes'] - $summary['scheduled_minutes'];
+
         return [
             ...$summary,
-            'balance_minutes' => $summary['worked_minutes'] - $summary['scheduled_minutes'],
+            'suspended_minutes' => max(0, $summary['original_scheduled_minutes'] - $summary['scheduled_minutes']),
+            'justified_minutes' => $coverageKnown ? $justifiedMinutes : null,
+            'coverage_known' => $coverageKnown,
+            'balance_minutes' => $balanceMinutes,
+            'gross_balance_minutes' => $balanceMinutes,
+            'functional_balance_minutes' => $coverageKnown
+                ? $balanceMinutes + $justifiedMinutes
+                : null,
             'occurrences' => $occurrences,
             'occurrences_count' => count($occurrences),
         ];
@@ -623,12 +664,16 @@ class MonthlyAttendanceReviewService
         $endDate = Carbon::createFromDate($year, $month, 1)->endOfMonth();
         $daysInMonth = $endDate->day;
 
+        $originalScheduledMinutes = 0;
         $scheduledMinutes = 0;
         $workedMinutes = 0;
+        $justifiedMinutes = 0;
+        $compensatedMinutes = 0;
+        $absenceMinutes = 0;
         $occurrences = [];
         $incompleteDaysCount = 0;
+        $occurrenceConflictCount = 0;
         $reportMinutes = [
-            'absence_minutes' => 0,
             'delay_minutes' => 0,
             'night_minutes' => 0,
             'positive_minutes' => 0,
@@ -637,13 +682,16 @@ class MonthlyAttendanceReviewService
 
         for ($d = 1; $d <= $daysInMonth; $d++) {
             $curDate = Carbon::createFromDate($year, $month, $d);
-            $journey = $batch->journeyFor($employee, $curDate);
+            $journey = $batch->journeyFor($employee, $curDate, forReport: $forReport);
 
+            $originalScheduledMinutes += $journey->originalScheduledMinutes ?? $journey->scheduledMinutes;
             $scheduledMinutes += $journey->scheduledMinutes;
             $workedMinutes += $journey->workedMinutes;
+            $justifiedMinutes += $journey->justifiedMinutes;
+            $compensatedMinutes += $journey->compensatedMinutes;
+            $absenceMinutes += $journey->absenceMinutes;
 
             if ($forReport) {
-                $reportMinutes['absence_minutes'] += $journey->absenceMinutes;
                 $reportMinutes['delay_minutes'] += $journey->lateMinutes;
                 $reportMinutes['night_minutes'] += $journey->physicalNightMinutes;
                 $difference = $journey->dailyDifferenceMinutes() ?? 0;
@@ -653,6 +701,9 @@ class MonthlyAttendanceReviewService
 
             if ($journey->isIncomplete) {
                 $incompleteDaysCount++;
+            }
+            if ($journey->occurrenceConflict) {
+                $occurrenceConflictCount++;
             }
             if ($journey->reviewReason !== null) {
                 $occurrences[] = $curDate->format('d/m').' — '.$journey->reviewReason;
@@ -676,12 +727,19 @@ class MonthlyAttendanceReviewService
             $occurrences[] = "{$pendingTreatmentsCount} solicitação(ões) de tratamento aguardando aprovação pelo RH";
         }
 
+        // 3.1. Ocorrências administrativas pendentes do colaborador no mês
+        $pendingOccurrencesCount = $batch->pendingOccurrencesCountFor($employee);
+        if ($pendingOccurrencesCount > 0) {
+            $occurrences[] = "{$pendingOccurrencesCount} solicitação(ões) de ocorrência aguardando aprovação pelo RH";
+        }
+
         // 4. Dados alterados após a conferência registrada
         if ($stale) {
             $occurrences[] = 'Conferência desatualizada — houve alterações após a última análise.';
         }
 
         $balanceMinutes = $workedMinutes - $scheduledMinutes;
+        $functionalBalanceMinutes = $balanceMinutes + $justifiedMinutes;
         $hasUnresolvedOccurrences = count($occurrences) > 0;
 
         // Determinar status inteligente
@@ -704,9 +762,20 @@ class MonthlyAttendanceReviewService
             'department' => $employee->sector?->name ?? 'Sem setor',
             'schedule_name' => $schedule?->name ?? 'Sem escala atribuída',
             'schedule_code' => $schedule?->code,
+            'original_scheduled_minutes' => $originalScheduledMinutes,
             'scheduled_minutes' => $scheduledMinutes,
+            'suspended_minutes' => max(0, $originalScheduledMinutes - $scheduledMinutes),
+            'compensated_minutes' => $compensatedMinutes,
             'worked_minutes' => $workedMinutes,
+            'justified_minutes' => $justifiedMinutes,
+            'coverage_known' => true,
+            'absence_minutes' => $absenceMinutes,
             'balance_minutes' => $balanceMinutes,
+            'gross_balance_minutes' => $balanceMinutes,
+            'functional_balance_minutes' => $functionalBalanceMinutes,
+            'approved_occurrences_count' => $batch->approvedOccurrencesCountFor($employee),
+            'pending_occurrences_count' => $pendingOccurrencesCount,
+            'occurrence_conflict_count' => $occurrenceConflictCount,
             'occurrences' => $occurrences,
             'occurrences_count' => count($occurrences),
             'has_unresolved_occurrences' => $hasUnresolvedOccurrences,
@@ -823,6 +892,14 @@ class MonthlyAttendanceReviewService
         $reviews = MonthlyAttendanceReview::where('year', $year)->where('month', $month)
             ->whereIn('employee_id', $ids)->get(['employee_id', 'status'])->keyBy('employee_id');
         $pending = $this->pendingCountsForChunk($ids, $start, $end);
+        $pendingOccurrenceOwners = EmployeeOccurrence::where('status', TreatmentEventStatus::Pending)
+            ->whereIn('employee_id', $ids)
+            ->where('start_date', '<=', $end->toDateString())
+            ->where('end_date', '>=', $start->toDateString())
+            ->distinct()
+            ->pluck('employee_id')
+            ->flip()
+            ->all();
         $batch = null;
         $statuses = [];
 
@@ -834,7 +911,7 @@ class MonthlyAttendanceReviewService
                 continue;
             }
 
-            if (isset($pending[$employee->id])) {
+            if (isset($pending[$employee->id]) || isset($pendingOccurrenceOwners[$employee->id])) {
                 $statuses[$employee->id] = AttendanceReviewStatus::WithOccurrences;
 
                 continue;
@@ -846,7 +923,7 @@ class MonthlyAttendanceReviewService
             if (! $hasOccurrence) {
                 for ($day = 1; $day <= $end->day; $day++) {
                     $journey = $batch->journeyFor($employee, Carbon::createFromDate($year, $month, $day));
-                    if ($journey->isIncomplete || $journey->reviewReason !== null) {
+                    if ($journey->isIncomplete || $journey->reviewReason !== null || $journey->occurrenceConflict || $journey->pendingOccurrence) {
                         $hasOccurrence = true;
 
                         break;
@@ -944,6 +1021,7 @@ class MonthlyAttendanceReviewService
         $pendingCount = 0;
         $withOccurrencesCount = 0;
         $staleCount = 0;
+        $occurrenceConflictEmployees = 0;
 
         $items = [];
 
@@ -955,6 +1033,9 @@ class MonthlyAttendanceReviewService
             foreach ($chunkItems as $data) {
                 if (! empty($data['stale'])) {
                     $staleCount++;
+                }
+                if (! empty($data['occurrence_conflict_count'])) {
+                    $occurrenceConflictEmployees++;
                 }
 
                 $items[] = $data;
@@ -997,6 +1078,19 @@ class MonthlyAttendanceReviewService
 
             if ($pendingTreatments > 0) {
                 $blockingReasons[] = "Existem {$pendingTreatments} solicitações de tratamento de ponto pendentes de aprovação pelo RH.";
+            }
+
+            $pendingOccurrences = EmployeeOccurrence::where('status', TreatmentEventStatus::Pending)
+                ->where('start_date', '<=', $endOfMonth->toDateString())
+                ->where('end_date', '>=', $startOfMonth->toDateString())
+                ->count();
+
+            if ($pendingOccurrences > 0) {
+                $blockingReasons[] = "Existem {$pendingOccurrences} solicitação(ões) de ocorrência pendentes de aprovação pelo RH.";
+            }
+
+            if ($occurrenceConflictEmployees > 0) {
+                $blockingReasons[] = "Existem {$occurrenceConflictEmployees} colaborador(es) com conflito de ocorrência que exige conciliação antes do fechamento.";
             }
         }
 

@@ -21,6 +21,7 @@ class ClosedPeriodEmployeeSnapshot extends Model
         'rule_profile_snapshot',
         'journey_snapshot',
         'treatment_snapshot',
+        'occurrence_snapshot',
         'time_bank_snapshot',
         'calendar_snapshot',
         'snapshot_hash',
@@ -34,6 +35,7 @@ class ClosedPeriodEmployeeSnapshot extends Model
         'rule_profile_snapshot' => 'array',
         'journey_snapshot' => 'array',
         'treatment_snapshot' => 'array',
+        'occurrence_snapshot' => 'array',
         'time_bank_snapshot' => 'array',
         'calendar_snapshot' => 'array',
     ];

@@ -146,6 +146,9 @@ class TimesheetJourneyService
         $rawPunchesByDate = $this->loadRawEntriesGroupedByDate($targetUser, $employee, $year, $month);
 
         foreach ($journeysData as $j) {
+            if (! is_array($j) || empty($j['date'])) {
+                continue;
+            }
             $date = $j['date'];
             $effectivePunches = $j['effective_punches'] ?? [];
             $workedMinutes = (int) ($j['worked_minutes'] ?? 0);
@@ -154,8 +157,18 @@ class TimesheetJourneyService
             $isPendingConfig = (bool) ($j['is_pending_configuration'] ?? false);
             $hasScheduledKey = array_key_exists('scheduled_minutes', $j);
             $scheduledMinutes = $hasScheduledKey ? (int) $j['scheduled_minutes'] : null;
+            $originalScheduledMinutes = array_key_exists('original_scheduled_minutes', $j)
+                ? (int) $j['original_scheduled_minutes']
+                : $scheduledMinutes;
+            $justifiedMinutes = (int) ($j['justified_minutes'] ?? 0);
+            $absenceMinutes = (int) ($j['absence_minutes'] ?? 0);
+            $occurrence = is_array($j['occurrence'] ?? null) ? $j['occurrence'] : null;
+            $occurrenceConflict = ! empty($j['occurrence_conflict']);
+            $pendingOccurrence = ! empty($j['pending_occurrence']);
+            $hasDayTreatments = $snapshotTreatmentsByDate->has($date);
 
-            if ($workedMinutes > 0 || ! empty($effectivePunches) || isset($rawPunchesByDate[$date])) {
+            if ($workedMinutes > 0 || ! empty($effectivePunches) || isset($rawPunchesByDate[$date])
+                || $hasDayTreatments || $occurrence !== null || $occurrenceConflict || $pendingOccurrence || $justifiedMinutes > 0) {
                 $totalWorkedMinutes += $workedMinutes;
                 $punchesCount = count($effectivePunches);
                 $totalPunchesCount += $punchesCount;
@@ -243,6 +256,32 @@ class TimesheetJourneyService
                     $humanStatement = sprintf('Você trabalhou %s em dia sem expediente previsto.', $humanWorked);
                     $humanDiff = sprintf('Diferença: +%d minutos.', $workedMinutes);
                     $attReason = null;
+                } elseif ($occurrence !== null && ($occurrence['effect'] ?? null) === 'offset' && $scheduledMinutes === 0 && $workedMinutes === 0) {
+                    $compMin = (int) ($j['compensated_minutes'] ?? ($occurrence['compensated_minutes'] ?? 0));
+                    $humanStatement = sprintf('%s — folga compensatória integral (%s).', $occurrence['label'] ?? 'Folga compensatória', CalculatedJourney::formatMinutes($compMin));
+                    $humanDiff = 'Diferença: 0 minutos.';
+                    $attReason = null;
+                } elseif ($occurrence !== null && ($occurrence['effect'] ?? null) === 'suspend' && $workedMinutes === 0) {
+                    $humanStatement = sprintf('%s — previsão dispensada.', $occurrence['label'] ?? 'Férias');
+                    $humanDiff = 'Diferença: 0 minutos.';
+                    $attReason = null;
+                } elseif ($scheduledMinutes > 0 && $workedMinutes === 0 && ($justifiedMinutes > 0 || $absenceMinutes === 0)) {
+                    if ($absenceMinutes > 0) {
+                        $humanStatement = sprintf(
+                            '%s — justificativa parcial (%s) com falta residual de %s.',
+                            $occurrence['label'] ?? 'Ocorrência',
+                            CalculatedJourney::formatMinutes($justifiedMinutes),
+                            CalculatedJourney::formatMinutes($absenceMinutes)
+                        );
+                        $humanDiff = sprintf('Diferença funcional: %s%d minutos.', $diffMinutes > 0 ? '+' : '', $diffMinutes);
+                        $attReason = sprintf('Falta residual de %d minutos após justificativa parcial.', $absenceMinutes);
+                    } else {
+                        $humanStatement = $occurrence !== null
+                            ? sprintf('%s — ausência integral justificada.', $occurrence['label'] ?? 'Ocorrência')
+                            : 'Ausência integral abonada/justificada.';
+                        $humanDiff = 'Diferença funcional: 0 minutos (ausência integral justificada).';
+                        $attReason = null;
+                    }
                 } else {
                     $humanStatement = 'Dia de folga ou sem expediente previsto.';
                     $humanDiff = 'Diferença: 0 minutos.';
@@ -258,6 +297,14 @@ class TimesheetJourneyService
                     'reference_punch_id' => $t['reference_punch_id'] ?? null,
                 ]);
 
+                $grossBalanceMinutes = array_key_exists('gross_balance_minutes', $j)
+                    ? (int) $j['gross_balance_minutes']
+                    : ($scheduledMinutes !== null ? $workedMinutes - $scheduledMinutes : null);
+                $functionalBalanceMinutes = array_key_exists('functional_balance_minutes', $j)
+                    ? ($j['functional_balance_minutes'] !== null ? (int) $j['functional_balance_minutes'] : null)
+                    : $diffMinutes;
+                $isSuspendedByOccurrence = $occurrence !== null && in_array($occurrence['effect'] ?? null, ['suspend', 'offset'], true);
+
                 $daysCalculated[$date] = [
                     'minutes' => $workedMinutes,
                     'hours' => $hours,
@@ -269,26 +316,34 @@ class TimesheetJourneyService
                     'is_incomplete' => $isIncomplete,
                     'is_open' => false,
                     'notes' => $j['treatment_notes'] ?? [],
+                    'original_scheduled_minutes' => $originalScheduledMinutes ?? 0,
                     'scheduled_minutes' => $scheduledMinutes ?? 0,
                     'scheduled_formatted' => $scheduledMinutes !== null ? CalculatedJourney::formatMinutes($scheduledMinutes) : 'N/D',
                     'worked_formatted' => CalculatedJourney::formatMinutes($workedMinutes),
+                    'absence_minutes' => $absenceMinutes,
                     'night_minutes' => (int) ($j['physical_night_minutes'] ?? ($j['night_work']['physical_night_minutes'] ?? 0)),
                     'night_equivalent_minutes' => (int) ($j['legal_night_equivalent_minutes'] ?? ($j['night_work']['legal_night_equivalent_minutes'] ?? 0)),
                     'overtime_minutes' => (int) ($j['overtime_minutes'] ?? 0),
                     'has_schedule' => $hasSchedule,
                     'is_pending_configuration' => $isPendingConfig,
-                    'is_day_off' => ((int) ($scheduledMinutes ?? 0)) === 0 && $hasSchedule,
+                    'is_day_off' => ((int) ($scheduledMinutes ?? 0)) === 0 && $hasSchedule && ! $isSuspendedByOccurrence,
                     'shift_code' => $j['shift_code'] ?? null,
                     'identified_shift_turn' => $j['identified_shift_turn'] ?? null,
                     'identified_shift_turn_label' => $j['identified_shift_turn_label'] ?? null,
                     'treatments' => $dayTreatments,
                     'effective_punches' => $effectivePunches,
                     'difference_minutes' => $diffMinutes,
+                    'gross_balance_minutes' => $grossBalanceMinutes,
+                    'functional_balance_minutes' => $functionalBalanceMinutes,
                     'difference_state' => $diffState,
                     'formatted_difference' => $formattedDiff,
                     'difference_badge_class' => $diffBadgeClass,
                     'tolerated_minutes' => (int) ($j['tolerated_minutes'] ?? 0),
-                    'justified_minutes' => (int) ($j['justified_minutes'] ?? 0),
+                    'justified_minutes' => $justifiedMinutes,
+                    'compensated_minutes' => (int) ($j['compensated_minutes'] ?? 0),
+                    'occurrence' => $occurrence,
+                    'occurrence_conflict' => $occurrenceConflict,
+                    'pending_occurrence' => $pendingOccurrence,
                     'settlement_modality' => $j['settlement_modality'] ?? null,
                     'destined_to_payroll_minutes' => (int) ($j['destined_to_payroll_minutes'] ?? 0),
                     'destined_to_compensation_minutes' => (int) ($j['destined_to_compensation_minutes'] ?? 0),
@@ -428,6 +483,7 @@ class TimesheetJourneyService
             'calendarSnapshot' => $snapshot->calendar_snapshot ?? [],
             'ruleProfileSnapshot' => $snapshot->rule_profile_snapshot ?? null,
             'treatmentSnapshot' => $treatmentSnapshot,
+            'occurrenceSnapshot' => $snapshot->occurrence_snapshot ?? [],
             'employeeSnapshot' => $snapshot->employee_snapshot ?? [],
             'flexibleDayShiftsCount' => $flexibleDayShiftsCount,
             'flexibleNightShiftsCount' => $flexibleNightShiftsCount,
@@ -462,10 +518,12 @@ class TimesheetJourneyService
         $pendingTreatments = $allMonthTreatments->where('status', TreatmentEventStatus::Pending)->groupBy(fn ($t) => $t->effective_at->format('Y-m-d'));
 
         $rawPunchesByDate = $this->loadRawEntriesGroupedByDate($targetUser, $employee, $year, $month);
+        $batch = app(MonthlyJourneyBatchService::class)->forCompetence(collect([$employee]), $year, $month);
 
-        // Identifica todas as datas no mês que possuem marcações ou solicitações de tratamento
+        // Identifica todas as datas no mês que possuem marcações, tratamentos ou ocorrências
         $activeDates = collect(array_keys($rawPunchesByDate))
             ->merge($treatmentsByDate->keys())
+            ->merge($batch->occurrenceDatesFor($employee))
             ->unique()
             ->sortDesc()
             ->values();
@@ -494,12 +552,13 @@ class TimesheetJourneyService
 
         foreach ($activeDates as $dateStr) {
             $date = Carbon::parse($dateStr);
-            $calculated = $this->calculateDailyJourneyAction->execute($employee, $date);
+            $calculated = $batch->journeyFor($employee, $date);
 
             $workedMinutes = $calculated->workedMinutes;
             $isIncomplete = $calculated->isIncomplete;
             $effectivePunches = $calculated->effectivePunches;
             $hasPendingTreatment = isset($pendingTreatments[$dateStr]);
+            $hasPendingCoverage = $hasPendingTreatment || $calculated->pendingOccurrence;
 
             $totalWorkedMinutes += $workedMinutes;
             // A saída usada na continuidade já é contada na sua data de registro.
@@ -516,7 +575,7 @@ class TimesheetJourneyService
                 $incompleteDaysCount++;
             }
 
-            if ($hasPendingTreatment) {
+            if ($hasPendingCoverage) {
                 $pendingTreatmentDaysCount++;
             }
 
@@ -529,7 +588,7 @@ class TimesheetJourneyService
             $diffState = $calculated->differenceState();
             $formattedDiff = $calculated->formattedDifference();
 
-            if ($hasPendingTreatment && $diffState === 'calculated') {
+            if ($hasPendingCoverage && $diffState === 'calculated') {
                 $diffState = 'partial';
             }
 
@@ -574,6 +633,8 @@ class TimesheetJourneyService
                 $flexiblePendingShiftsCount++;
             }
 
+            $isSuspendedByOccurrence = $calculated->occurrence !== null && in_array($calculated->occurrence['effect'] ?? null, ['suspend', 'offset'], true);
+
             $daysCalculated[$dateStr] = [
                 'minutes' => $workedMinutes,
                 'hours' => $hours,
@@ -585,26 +646,34 @@ class TimesheetJourneyService
                 'is_incomplete' => $isIncomplete,
                 'is_open' => ($statusInfo['key'] === 'in_progress'),
                 'notes' => $calculated->treatmentNotes,
+                'original_scheduled_minutes' => $calculated->originalScheduledMinutes ?? $calculated->scheduledMinutes,
                 'scheduled_minutes' => $calculated->scheduledMinutes,
                 'scheduled_formatted' => $calculated->formattedScheduled(),
                 'worked_formatted' => $calculated->formattedWorked(),
+                'absence_minutes' => $calculated->absenceMinutes,
                 'night_minutes' => $calculated->nightWorkedMinutes(),
                 'night_equivalent_minutes' => $calculated->legalNightEquivalentMinutes(),
                 'overtime_minutes' => $calculated->overtimeMinutes,
                 'has_schedule' => $calculated->hasSchedule,
                 'is_pending_configuration' => $calculated->isPendingConfiguration,
-                'is_day_off' => $calculated->scheduledMinutes === 0 && $calculated->hasSchedule,
+                'is_day_off' => $calculated->scheduledMinutes === 0 && $calculated->hasSchedule && ! $isSuspendedByOccurrence,
                 'shift_code' => $calculated->shiftCode,
                 'identified_shift_turn' => $calculated->identifiedShiftTurn,
                 'identified_shift_turn_label' => $calculated->identifiedShiftTurnLabel,
-                'has_pending_treatment' => $hasPendingTreatment,
+                'has_pending_treatment' => $hasPendingCoverage,
                 'treatments' => $dayTreatments,
                 'difference_minutes' => $diffMinutes,
+                'gross_balance_minutes' => $calculated->grossBalanceMinutes(),
+                'functional_balance_minutes' => $calculated->functionalBalanceMinutes(),
                 'difference_state' => $diffState,
                 'formatted_difference' => $formattedDiff,
                 'difference_badge_class' => $diffBadgeClass,
                 'tolerated_minutes' => $calculated->toleratedMinutes,
                 'justified_minutes' => $calculated->justifiedMinutes,
+                'compensated_minutes' => $calculated->compensatedMinutes,
+                'occurrence' => $calculated->occurrence,
+                'occurrence_conflict' => $calculated->occurrenceConflict,
+                'pending_occurrence' => $calculated->pendingOccurrence,
                 'settlement_modality' => $calculated->settlementModality?->value,
                 'destined_to_payroll_minutes' => $calculated->destinedToPayrollMinutes,
                 'destined_to_compensation_minutes' => $calculated->destinedToCompensationMinutes,
@@ -812,6 +881,7 @@ class TimesheetJourneyService
             'monthlyDifferencesSummary' => $differencesSummary,
             'operatesTimeBank' => $operatesTimeBank,
             'allTreatments' => $allMonthTreatments,
+            'occurrenceSnapshot' => $batch->occurrenceSnapshotFor($employee),
             'flexibleDayShiftsCount' => $flexibleDayShiftsCount,
             'flexibleNightShiftsCount' => $flexibleNightShiftsCount,
             'flexiblePendingShiftsCount' => $flexiblePendingShiftsCount,
@@ -830,10 +900,10 @@ class TimesheetJourneyService
         bool $hasPendingTreatment,
         ?Employee $employee = null
     ): array {
-        if ($hasPendingTreatment || $journey->reviewReason !== null) {
+        if ($hasPendingTreatment || $journey->pendingOccurrence || $journey->reviewReason !== null) {
             return [
                 'key' => 'pending_treatment',
-                'label' => $hasPendingTreatment ? 'Aguardando tratamento' : 'Pendente de conferência',
+                'label' => $hasPendingTreatment ? 'Aguardando tratamento' : ($journey->pendingOccurrence ? 'Ocorrência pendente' : 'Pendente de conferência'),
                 'badge_class' => 'bg-amber-50 text-amber-800 border-amber-200',
             ];
         }
@@ -842,6 +912,14 @@ class TimesheetJourneyService
         $punchCount = count($punches);
 
         if ($punchCount === 0) {
+            if ($journey->occurrence !== null) {
+                return [
+                    'key' => 'occurrence',
+                    'label' => $journey->occurrence['label'] ?? 'Ocorrência autorizada',
+                    'badge_class' => 'bg-indigo-50 text-indigo-800 border-indigo-200',
+                ];
+            }
+
             return [
                 'key' => 'no_punches',
                 'label' => 'Sem marcações',

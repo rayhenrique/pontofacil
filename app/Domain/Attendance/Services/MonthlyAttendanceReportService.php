@@ -9,6 +9,7 @@ use App\Enums\AttendanceReviewStatus;
 use App\Enums\UserRole;
 use App\Models\ClosedPeriod;
 use App\Models\Employee;
+use App\Models\EmployeeOccurrence;
 use App\Models\MonthlyAttendanceReportLog;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\PunchEvent;
@@ -157,7 +158,7 @@ class MonthlyAttendanceReportService
 
             $visibleSnapshots = (clone $snapshotQuery)->whereIn('id', array_keys($visible))->orderBy('id')->get([
                 'id', 'employee_id', 'employee_snapshot', 'schedule_snapshot', 'shifts_snapshot',
-                'journey_snapshot', 'treatment_snapshot',
+                'journey_snapshot', 'treatment_snapshot', 'occurrence_snapshot',
             ]);
             $reviews = MonthlyAttendanceReview::with('reviewer:id,name')
                 ->where('year', $year)->where('month', $month)
@@ -172,6 +173,7 @@ class MonthlyAttendanceReportService
                 $shiftsData = $snap->shifts_snapshot ?? [];
                 $journeys = $snap->journey_snapshot ?? [];
                 $treatments = $snap->treatment_snapshot ?? [];
+                $approvedOccurrencesCount = is_array($snap->occurrence_snapshot) ? count($snap->occurrence_snapshot) : 0;
 
                 $summary = $reviewService->summarizeClosedJourneys($journeys, $review);
 
@@ -192,6 +194,7 @@ class MonthlyAttendanceReportService
                     ...$summary,
                     'shifts_count' => count($shiftsData),
                     'treatments_count' => count($treatments),
+                    'approved_occurrences_count' => $approvedOccurrencesCount,
                     'review_status' => $reviewStatus,
                     'review_status_label' => $reviewStatus->label(),
                     'reservation_notes' => $review?->reservation_notes,
@@ -367,6 +370,16 @@ class MonthlyAttendanceReportService
             $traced[$ownerId] = true;
         }
 
+        $occurrenceOwners = EmployeeOccurrence::whereIn('employee_id', $employeeIds)
+            ->where('start_date', '<=', $end->format('Y-m-d'))
+            ->where('end_date', '>=', $start->format('Y-m-d'))
+            ->distinct()
+            ->pluck('employee_id')
+            ->all();
+        foreach ($occurrenceOwners as $ownerId) {
+            $traced[$ownerId] = true;
+        }
+
         return $traced;
     }
 
@@ -389,9 +402,16 @@ class MonthlyAttendanceReportService
             'establishment_name' => $employee->sector?->establishment?->name ?? 'Sede',
             'schedule_name' => 'Histórico indisponível',
             'schedule_modality' => '—',
+            'original_scheduled_minutes' => 0,
             'scheduled_minutes' => 0,
+            'suspended_minutes' => 0,
+            'compensated_minutes' => 0,
             'worked_minutes' => 0,
+            'justified_minutes' => null,
+            'coverage_known' => false,
             'balance_minutes' => 0,
+            'gross_balance_minutes' => 0,
+            'functional_balance_minutes' => null,
             'positive_minutes' => 0,
             'negative_minutes' => 0,
             'absence_minutes' => 0,
@@ -399,6 +419,7 @@ class MonthlyAttendanceReportService
             'night_minutes' => 0,
             'shifts_count' => 0,
             'treatments_count' => 0,
+            'approved_occurrences_count' => 0,
             'review_status' => $reviewStatus,
             'review_status_label' => 'Histórico indisponível',
             'reservation_notes' => $review?->reservation_notes,
@@ -515,6 +536,10 @@ class MonthlyAttendanceReportService
             'Tipo do Relatório',
             'Competência',
             'Versão Fechamento',
+            'Previsão Original (h)',
+            'Horas Justificadas (h)',
+            'Saldo Funcional (h)',
+            'Ocorrências Aprovadas (qtd)',
         ];
 
         yield implode(';', array_map([$this, 'escapeCsvField'], $headers))."\r\n";
@@ -551,6 +576,14 @@ class MonthlyAttendanceReportService
                 $reportType,
                 $competenceStr,
                 $versionStr,
+                $this->formatMinutesToHoursString((int) ($r['original_scheduled_minutes'] ?? $r['scheduled_minutes'])),
+                ($r['coverage_known'] ?? false)
+                    ? $this->formatMinutesToHoursString((int) ($r['justified_minutes'] ?? 0))
+                    : 'N/D',
+                ($r['coverage_known'] ?? false)
+                    ? $this->formatMinutesToHoursString((int) ($r['functional_balance_minutes'] ?? $r['balance_minutes']), true)
+                    : 'N/D',
+                (string) ($r['approved_occurrences_count'] ?? 0),
             ];
 
             yield implode(';', array_map([$this, 'escapeCsvField'], $row))."\r\n";
@@ -623,9 +656,15 @@ class MonthlyAttendanceReportService
     {
         return [
             'total_employees' => 0,
+            'original_scheduled_minutes' => 0,
             'scheduled_minutes' => 0,
+            'suspended_minutes' => 0,
+            'compensated_minutes' => 0,
             'worked_minutes' => 0,
+            'justified_minutes' => 0,
             'balance_minutes' => 0,
+            'gross_balance_minutes' => 0,
+            'functional_balance_minutes' => 0,
             'positive_minutes' => 0,
             'negative_minutes' => 0,
             'absence_minutes' => 0,
@@ -633,17 +672,29 @@ class MonthlyAttendanceReportService
             'delay_minutes' => 0,
             'shifts_count' => 0,
             'treatments_count' => 0,
+            'approved_occurrences_count' => 0,
             'reviewed_count' => 0,
             'with_reservation_count' => 0,
+            'all_coverage_known' => true,
         ];
     }
 
     protected function accumulateTotals(array &$totals, array $row): void
     {
         $totals['total_employees']++;
+        $totals['original_scheduled_minutes'] += (int) ($row['original_scheduled_minutes'] ?? $row['scheduled_minutes']);
         $totals['scheduled_minutes'] += $row['scheduled_minutes'];
+        $totals['suspended_minutes'] += (int) ($row['suspended_minutes'] ?? 0);
+        $totals['compensated_minutes'] += (int) ($row['compensated_minutes'] ?? 0);
         $totals['worked_minutes'] += $row['worked_minutes'];
         $totals['balance_minutes'] += $row['balance_minutes'];
+        $totals['gross_balance_minutes'] += (int) ($row['gross_balance_minutes'] ?? $row['balance_minutes']);
+        if (($row['coverage_known'] ?? true) === false) {
+            $totals['all_coverage_known'] = false;
+        } else {
+            $totals['justified_minutes'] += (int) ($row['justified_minutes'] ?? 0);
+            $totals['functional_balance_minutes'] += (int) ($row['functional_balance_minutes'] ?? $row['balance_minutes']);
+        }
         $totals['positive_minutes'] += $row['positive_minutes'];
         $totals['negative_minutes'] += $row['negative_minutes'];
         $totals['absence_minutes'] += $row['absence_minutes'];
@@ -651,6 +702,7 @@ class MonthlyAttendanceReportService
         $totals['delay_minutes'] += $row['delay_minutes'];
         $totals['shifts_count'] += $row['shifts_count'];
         $totals['treatments_count'] += $row['treatments_count'];
+        $totals['approved_occurrences_count'] += (int) ($row['approved_occurrences_count'] ?? 0);
 
         if ($row['review_status'] === AttendanceReviewStatus::Reviewed) {
             $totals['reviewed_count']++;

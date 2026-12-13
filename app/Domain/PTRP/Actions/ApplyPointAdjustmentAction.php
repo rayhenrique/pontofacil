@@ -6,6 +6,7 @@ use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\PunchEvent;
 use App\Models\TimeEntry;
@@ -75,7 +76,8 @@ class ApplyPointAdjustmentAction
                 $autoApprove,
                 $idempotencyKey
             ) {
-                // Serialização de concorrência com lock pessimista no Employee
+                // Serialização de concorrência respeitando a hierarquia Company (S) -> Employee (X)
+                Company::query()->sharedLock()->first(['id']);
                 Employee::where('id', $employee->id)->lockForUpdate()->first();
 
                 // 1. Validação de Permissão e Segregação de Funções

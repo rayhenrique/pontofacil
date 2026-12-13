@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Domain\LaborRules\OccurrenceRules;
 use App\Enums\LaborRuleApprovalStatus;
 use App\Enums\LegalRegime;
 use Carbon\Carbon;
@@ -10,6 +11,8 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -68,6 +71,31 @@ class LaborRuleProfile extends Model
             $profile->validateLegalConsistency();
             $profile->validateApprovedImmutability();
         });
+
+        static::saved(function (LaborRuleProfile $profile): void {
+            $before = $profile->getOriginal('configuration')['occurrence_rules'] ?? [];
+            $after = $profile->configuration['occurrence_rules'] ?? [];
+            $changed = $profile->wasChanged([
+                'configuration', 'approval_status', 'legal_reference', 'effective_from', 'effective_until', 'legal_regime', 'entity_name',
+            ]);
+            if ((! $before && ! $after) || (! $changed && ! $profile->wasRecentlyCreated)) {
+                return;
+            }
+
+            $audit = [
+                'profile_id' => $profile->id,
+                'version' => $profile->version,
+                'actor_id' => auth()->id(),
+                'status' => $profile->approval_status->value,
+                'regime' => $profile->legal_regime->value,
+                'from' => $profile->effective_from->toDateString(),
+                'until' => $profile->effective_until?->toDateString(),
+                'basis_hash' => hash('sha256', $profile->legal_reference),
+                'before' => $before,
+                'after' => $after,
+            ];
+            DB::afterCommit(fn () => Log::info('labor_profile.occurrence_rules_changed', $audit));
+        });
     }
 
     public function approvedByUser(): BelongsTo
@@ -115,6 +143,9 @@ class LaborRuleProfile extends Model
         }
 
         $config = $this->configuration ?? [];
+        if (array_key_exists('occurrence_rules', $config)) {
+            OccurrenceRules::validate($config['occurrence_rules']);
+        }
         $regime = $this->legal_regime instanceof LegalRegime ? $this->legal_regime : LegalRegime::tryFrom((string) $this->legal_regime);
 
         if ($regime === LegalRegime::CLT) {
@@ -228,6 +259,9 @@ class LaborRuleProfile extends Model
         }
 
         $mergedConfig = array_merge($this->configuration ?? [], $changes['configuration'] ?? []);
+        if (! isset($changes['configuration']['occurrence_rules'])) {
+            unset($mergedConfig['occurrence_rules']);
+        }
 
         return self::create([
             'name' => $changes['name'] ?? $this->name,

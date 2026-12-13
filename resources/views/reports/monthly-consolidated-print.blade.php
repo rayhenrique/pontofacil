@@ -267,6 +267,14 @@
                         @else
                             00:00
                         @endif
+                        @if (($r['coverage_known'] ?? false) && ($r['justified_minutes'] ?? 0) > 0)
+                            @php
+                                $func = (int) ($r['functional_balance_minutes'] ?? $r['balance_minutes']);
+                                $funcStr = ($func > 0 ? '+' : ($func < 0 ? '-' : '')).sprintf('%02d:%02d', intdiv(abs($func), 60), abs($func) % 60);
+                                $justStr = sprintf('%02d:%02d', intdiv((int) $r['justified_minutes'], 60), ((int) $r['justified_minutes']) % 60);
+                            @endphp
+                            <div style="font-size: 6pt; font-weight: normal; color: #4b5563;">Just.: {{ $justStr }} • Func.: {{ $funcStr }}</div>
+                        @endif
                     </td>
                     <td class="text-right font-mono">{{ sprintf('%02d:%02d', intdiv($r['absence_minutes'], 60), $r['absence_minutes'] % 60) }}</td>
                     <td class="text-right font-mono">{{ sprintf('%02d:%02d', intdiv($r['delay_minutes'], 60), $r['delay_minutes'] % 60) }}</td>

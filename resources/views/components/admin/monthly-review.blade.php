@@ -865,7 +865,13 @@ new #[Layout('layouts.app')] #[Title('Conferência Mensal de Frequência')] clas
                         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono pt-1 text-gray-700 dark:text-gray-300">
                             <span>Previsto: <strong>{{ $this->formatHours($reviewingData['scheduled_minutes']) }}</strong></span>
                             <span>Trabalhado: <strong>{{ $this->formatHours($reviewingData['worked_minutes']) }}</strong></span>
-                            <span>Diferença: <strong>{{ $this->formatMinutes($reviewingData['balance_minutes']) }}</strong></span>
+                            <span>Diferença bruta: <strong>{{ $this->formatMinutes($reviewingData['balance_minutes']) }}</strong></span>
+                            @if (($reviewingData['coverage_known'] ?? false) && (($reviewingData['justified_minutes'] ?? 0) > 0 || ($reviewingData['suspended_minutes'] ?? 0) > 0))
+                                @if (($reviewingData['justified_minutes'] ?? 0) > 0)
+                                    <span>Justificado: <strong>{{ $this->formatHours((int) $reviewingData['justified_minutes']) }}</strong></span>
+                                @endif
+                                <span>Saldo funcional: <strong>{{ $this->formatMinutes((int) ($reviewingData['functional_balance_minutes'] ?? $reviewingData['balance_minutes'])) }}</strong></span>
+                            @endif
                         </div>
                     </div>
 

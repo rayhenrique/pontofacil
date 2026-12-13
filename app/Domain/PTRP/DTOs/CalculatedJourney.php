@@ -3,6 +3,7 @@
 namespace App\Domain\PTRP\DTOs;
 
 use App\Domain\LaborRules\DTOs\NightWorkCalculationResult;
+use App\Domain\LaborRules\DTOs\WorkInterval;
 use App\Domain\Settlement\DTOs\WorkTimeSettlementSummary;
 use App\Domain\Settlement\Enums\SettlementModality;
 
@@ -11,6 +12,7 @@ class CalculatedJourney
     /**
      * @param  array<int, array{time: string, type: string, source: string, id: ?string}>  $effectivePunches
      * @param  array<int, string>  $treatmentNotes
+     * @param  list<WorkInterval>  $previewIntervals  Intervalos físicos transitórios, fora dos snapshots.
      * @param  array<int, array{date: string, type: string, name: string, scope: string, work_behavior: string}>  $calendarSnapshot  Snapshot dos eventos de calendário utilizados na apuração
      */
     public function __construct(
@@ -56,12 +58,34 @@ class CalculatedJourney
         public ?WorkTimeSettlementSummary $settlementSummary = null,
         public int $toleratedMinutes = 0,
         public int $justifiedMinutes = 0,
+        public int $compensatedMinutes = 0,
         public bool $isFuture = false,
         public bool $isInProgress = false,
         public ?string $identifiedShiftTurn = null,
         public ?string $identifiedShiftTurnLabel = null,
         public ?string $reviewReason = null,
+        private array $previewIntervals = [],
+        public ?int $originalScheduledMinutes = null,
+        public ?array $occurrence = null,
+        public bool $occurrenceConflict = false,
+        public bool $pendingOccurrence = false,
     ) {}
+
+    public function grossBalanceMinutes(): int
+    {
+        return $this->workedMinutes - $this->scheduledMinutes;
+    }
+
+    public function functionalBalanceMinutes(): ?int
+    {
+        return $this->differenceState() === 'calculated' && ! $this->isInProgress
+            ? $this->grossBalanceMinutes() + $this->justifiedMinutes : null;
+    }
+
+    public function hasWorkDuring(WorkInterval $window): bool
+    {
+        return array_any($this->previewIntervals, fn (WorkInterval $worked) => $worked->overlaps($window->start, $window->end));
+    }
 
     public static function formatMinutes(int $minutes, bool $withSign = false): string
     {
@@ -111,7 +135,7 @@ class CalculatedJourney
             return 0;
         }
 
-        return $this->workedMinutes - $this->scheduledMinutes;
+        return $this->grossBalanceMinutes() + $this->justifiedMinutes;
     }
 
     public function differenceState(): string
@@ -184,6 +208,24 @@ class CalculatedJourney
             return 'Jornada incompleta: registre as marcações pendentes.';
         }
 
+        if ($this->occurrence !== null && ($this->occurrence['effect'] ?? null) === 'offset' && $this->compensatedMinutes > 0) {
+            if ($this->scheduledMinutes === 0 && $this->workedMinutes === 0) {
+                return sprintf(
+                    '%s — folga compensatória integral (%s).',
+                    $this->occurrence['label'] ?? 'Folga compensatória',
+                    self::formatHumanHoursMinutes($this->compensatedMinutes)
+                );
+            }
+            if ($this->scheduledMinutes > 0 && $this->workedMinutes > 0) {
+                return sprintf(
+                    'Você trabalhou %s de uma jornada exigível de %s (folga compensatória de %s).',
+                    self::formatHumanHoursMinutes($this->workedMinutes),
+                    self::formatHumanHoursMinutes($this->scheduledMinutes),
+                    self::formatHumanHoursMinutes($this->compensatedMinutes)
+                );
+            }
+        }
+
         if ($this->scheduledMinutes > 0 && $this->workedMinutes > 0) {
             return sprintf(
                 'Você trabalhou %s de uma jornada prevista de %s.',
@@ -197,11 +239,27 @@ class CalculatedJourney
         }
 
         if ($this->scheduledMinutes > 0 && $this->workedMinutes === 0) {
+            if ($this->occurrence !== null && ($this->occurrence['effect'] ?? null) === 'justify' && $this->justifiedMinutes > 0) {
+                if ($this->absenceMinutes > 0) {
+                    return sprintf(
+                        '%s — justificativa parcial (%s) com falta residual de %s.',
+                        $this->occurrence['label'] ?? 'Ocorrência',
+                        self::formatHumanHoursMinutes($this->justifiedMinutes),
+                        self::formatHumanHoursMinutes($this->absenceMinutes)
+                    );
+                }
+
+                return sprintf('%s — ausência integral justificada.', $this->occurrence['label'] ?? 'Ocorrência');
+            }
             if ($this->absenceMinutes === 0) {
                 return 'Ausência integral abonada/justificada.';
             }
 
             return sprintf('Ausência de %s de jornada prevista.', self::formatHumanHoursMinutes($this->scheduledMinutes));
+        }
+
+        if ($this->occurrence !== null && ($this->occurrence['effect'] ?? null) === 'suspend' && $this->workedMinutes === 0) {
+            return sprintf('%s — previsão dispensada.', $this->occurrence['label'] ?? 'Férias');
         }
 
         return 'Dia de folga ou sem expediente previsto.';
@@ -266,6 +324,13 @@ class CalculatedJourney
     {
         return [
             'date' => $this->date,
+            'coverage_version' => 1,
+            'original_scheduled_minutes' => $this->originalScheduledMinutes ?? $this->scheduledMinutes,
+            'gross_balance_minutes' => $this->grossBalanceMinutes(),
+            'functional_balance_minutes' => $this->functionalBalanceMinutes(),
+            'occurrence' => $this->occurrence,
+            'occurrence_conflict' => $this->occurrenceConflict,
+            'pending_occurrence' => $this->pendingOccurrence,
             'scheduled_minutes' => $this->scheduledMinutes,
             'worked_minutes' => $this->workedMinutes,
             'ordinary_minutes' => $this->ordinaryMinutes,
@@ -310,6 +375,7 @@ class CalculatedJourney
             'settlement_summary' => $this->settlementSummary?->toArray(),
             'tolerated_minutes' => $this->toleratedMinutes,
             'justified_minutes' => $this->justifiedMinutes,
+            'compensated_minutes' => $this->compensatedMinutes,
             'is_future' => $this->isFuture,
             'is_in_progress' => $this->isInProgress,
             'identified_shift_turn' => $this->identifiedShiftTurn,

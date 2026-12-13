@@ -4,8 +4,10 @@ use App\Domain\Company\Services\CurrentCompany;
 use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Http\Controllers\FiscalizacaoController;
 use App\Http\Controllers\MonthlyAttendanceReportController;
+use App\Http\Controllers\OccurrenceAttachmentController;
 use App\Http\Controllers\ReceiptController;
 use App\Http\Controllers\SectorQrCodeController;
+use App\Http\Middleware\EnsureOccurrencesUiEnabled;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use Illuminate\Filesystem\FilesystemAdapter;
@@ -74,6 +76,17 @@ Route::middleware('auth')->group(function () {
     // PTRP Treatment Requests (Admin & Gestor - Segregação Operacional / RH)
     Route::middleware('can:manageTreatments,App\Models\User')->prefix('admin')->name('admin.')->group(function () {
         Route::livewire('/treatment-requests', 'admin.treatment-requests')->name('treatment-requests');
+        Route::livewire('/occurrences', 'admin.occurrences')
+            ->middleware(EnsureOccurrencesUiEnabled::class)
+            ->name('occurrences');
+    });
+
+    // Conteúdo protegido e download privado de anexos de ocorrências.
+    Route::middleware(EnsureOccurrencesUiEnabled::class)->group(function () {
+        Route::get('/occurrences/{id}/protected', [OccurrenceAttachmentController::class, 'details'])
+            ->name('occurrences.protected');
+        Route::get('/occurrences/{id}/attachment', [OccurrenceAttachmentController::class, 'download'])
+            ->name('occurrences.attachment');
     });
 
     // Visualização Segura de Atestados / Comprovantes de Tratamento (LGPD: exclusivamente armazenamento privado, sem fallback público)

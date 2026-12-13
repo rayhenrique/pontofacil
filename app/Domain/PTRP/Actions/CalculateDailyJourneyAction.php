@@ -2,6 +2,7 @@
 
 namespace App\Domain\PTRP\Actions;
 
+use App\Domain\Calendar\DTOs\ResolvedCalendarDay;
 use App\Domain\Calendar\Services\WorkCalendarService;
 use App\Domain\Company\Services\CurrentCompany;
 use App\Domain\LaborRules\Actions\CalculateNightWorkAction;
@@ -11,12 +12,14 @@ use App\Domain\PTRP\DTOs\DailyJourneyPrefetch;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Domain\PTRP\Policies\LaborPolicy;
+use App\Domain\PTRP\Services\OccurrenceCoverageService;
 use App\Domain\Settlement\DTOs\WorkTimeApuracaoResult;
 use App\Domain\Settlement\Services\WorkTimeSettlementService;
 use App\Domain\WorkSchedule\Services\FlexibleShiftService;
 use App\Domain\WorkSchedule\Services\ShiftMidnightService;
 use App\Enums\ShiftStatus;
 use App\Enums\ShiftType;
+use App\Enums\WorkBehavior;
 use App\Enums\WorkScheduleModality;
 use App\Models\Employee;
 use App\Models\Establishment;
@@ -28,6 +31,7 @@ use App\Models\TreatmentEvent;
 use App\Models\WorkSchedule;
 use App\Models\WorkTimeSettlementPolicy;
 use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
@@ -481,7 +485,7 @@ class CalculateDailyJourneyAction
             if ($classifiedTurn === FlexibleShiftService::TURN_DAY) {
                 $identifiedShiftTurnLabel = 'Diurno';
                 $treatmentNotes[] = 'Turno identificado: Diurno (07:00 às 19:00).';
-                if ($shift) {
+                if ($shift && ! $prefetch?->readOnly) {
                     $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_DAY, $localDay, $workSchedule);
                     $shift->refresh();
                     $scheduledMinutes = 720 - $shift->break_minutes;
@@ -489,7 +493,7 @@ class CalculateDailyJourneyAction
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_NIGHT) {
                 $identifiedShiftTurnLabel = 'Noturno';
                 $treatmentNotes[] = 'Turno identificado: Noturno (19:00 às 07:00 do dia seguinte).';
-                if ($shift) {
+                if ($shift && ! $prefetch?->readOnly) {
                     $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_NIGHT, $localDay, $workSchedule);
                     $shift->refresh();
                     $scheduledMinutes = 720 - $shift->break_minutes;
@@ -497,7 +501,7 @@ class CalculateDailyJourneyAction
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_PENDING) {
                 $identifiedShiftTurnLabel = 'Pendente de Classificação';
                 $treatmentNotes[] = 'Plantonista Flexível: marcações fora das janelas de referência de turno — jornada pendente de classificação para conferência administrativa.';
-                if ($shift) {
+                if ($shift && ! $prefetch?->readOnly) {
                     $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_PENDING, $localDay, $workSchedule);
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_UNDEFINED) {
@@ -900,13 +904,15 @@ class CalculateDailyJourneyAction
                 : Carbon::parse($firstTodayPunch['timestamp'] ?? ($dateStr.' '.$firstTodayPunch['time']), $tz);
 
             // Localizar o último plantão anterior do colaborador
-            $lastPriorShift = ShiftAssignment::where('employee_id', $employee->id)
-                ->whereIn('status', [ShiftStatus::Scheduled, ShiftStatus::Confirmed, ShiftStatus::Completed])
-                ->where('is_day_off', false)
-                ->where('start_at_local', '<', $todayEntryTime)
-                ->where('id', '!=', $shift?->id ?? 0)
-                ->orderBy('start_at_local', 'desc')
-                ->first();
+            $lastPriorShift = $prefetch?->priorShiftResolver
+                ? ($prefetch->priorShiftResolver)($todayEntryTime, $shift)
+                : ShiftAssignment::where('employee_id', $employee->id)
+                    ->whereIn('status', [ShiftStatus::Scheduled, ShiftStatus::Confirmed, ShiftStatus::Completed])
+                    ->where('is_day_off', false)
+                    ->where('start_at_local', '<', $todayEntryTime)
+                    ->where('id', '!=', $shift?->id ?? 0)
+                    ->orderBy('start_at_local', 'desc')
+                    ->first();
 
             if ($lastPriorShift) {
                 $restHours = round($lastPriorShift->end_at_local->diffInMinutes($todayEntryTime, false) / 60, 2);
@@ -1033,6 +1039,226 @@ class CalculateDailyJourneyAction
             $ordinaryMinutes = 0;
         }
 
+        $originalScheduledMinutes = $scheduledMinutes;
+        $coverageService = app(OccurrenceCoverageService::class);
+        $records = $prefetch?->occurrences ?? ($coverageService->forPeriod(collect([$employee]), $date, $date)[$employee->id][$dateStr] ?? []);
+        $hasActiveWorkingShift = $shift !== null && ! $shift->is_day_off;
+        $hasPrevShiftOverlap = $prevShift !== null && ! $prevShift->is_day_off
+            && $prevShift->end_at_local->toDateTimeString() > $dayStart->toDateTimeString();
+
+        $shiftSpan = $hasActiveWorkingShift
+            ? new WorkInterval(
+                CarbonImmutable::parse($shift->start_at_local->format('Y-m-d H:i:s'), $tz),
+                CarbonImmutable::parse($shift->end_at_local->format('Y-m-d H:i:s'), $tz),
+                'expected'
+            )
+            : null;
+        $prevShiftSpan = $hasPrevShiftOverlap
+            ? new WorkInterval(
+                CarbonImmutable::parse($prevShift->start_at_local->format('Y-m-d H:i:s'), $tz),
+                CarbonImmutable::parse($prevShift->end_at_local->format('Y-m-d H:i:s'), $tz),
+                'expected'
+            )
+            : null;
+
+        // Se ontem teve plantão noturno autorizado invadindo a madrugada de hoje,
+        // justificativas parciais integralmente contidas nesse plantão pertencem à data de início do plantão.
+        if ($isPrevShiftMidnight && $prevShiftSpan !== null && $records !== []) {
+            $prevStartStr = $prevShiftSpan->start->format('Y-m-d H:i:s');
+            $prevEndStr = $prevShiftSpan->end->format('Y-m-d H:i:s');
+            $records = array_values(array_filter(
+                $records,
+                fn (array $entry) => ! (($entry['partial'] ?? false) === true
+                    && $entry['from'] >= $prevStartStr
+                    && $entry['until'] <= $prevEndStr)
+            ));
+        }
+
+        // Se hoje tem plantão noturno autorizado atravessando a meia-noite, incorporar justificativas parciais
+        // do dia seguinte que incidam dentro da extensão do plantão (evitando dupla contagem no dia seguinte).
+        if ($isCurrentShiftMidnight && $shiftSpan !== null && $shift->end_at_local->toDateTimeString() > $dayEnd->toDateTimeString()) {
+            $nextDayRecords = ($prefetch !== null && $prefetch->nextDayOccurrences !== null)
+                ? $prefetch->nextDayOccurrences
+                : ($coverageService->partialForDate(collect([$employee]), $localDay->copy()->addDay())[$employee->id] ?? []);
+            $shiftEndStr = $shiftSpan->end->format('Y-m-d H:i:s');
+            $dayEndStr = $dayEnd->format('Y-m-d H:i:s');
+            $seenIds = array_flip(array_column($records, 'id'));
+            foreach ($nextDayRecords as $nextEntry) {
+                if (($nextEntry['partial'] ?? false) === true
+                    && $nextEntry['from'] < $shiftEndStr
+                    && $nextEntry['until'] > $dayEndStr
+                    && ! isset($seenIds[$nextEntry['id']])) {
+                    $records[] = $nextEntry;
+                    $seenIds[$nextEntry['id']] = true;
+                }
+            }
+        }
+
+        $shiftCrossesBoundary = $hasPrevShiftOverlap
+            || ($hasActiveWorkingShift && $shift->end_at_local->toDateTimeString() > $dayEnd->toDateTimeString());
+        $hasUndefinedFlexibleShift = $hasActiveWorkingShift && in_array($identifiedShiftTurn, [
+            FlexibleShiftService::TURN_UNDEFINED, FlexibleShiftService::TURN_PENDING,
+        ], true);
+
+        $expectedWorkIntervals = $this->buildExpectedWorkIntervals(
+            dateStr: $dateStr,
+            timezone: $tz,
+            hasSchedule: $hasSchedule,
+            scheduledMinutes: $scheduledMinutes,
+            expectedPeriods: $expectedPeriods,
+            shift: $hasActiveWorkingShift ? $shift : null,
+            shiftSpan: $shiftSpan,
+            calendarDay: $calendarDay,
+            is12x36: $is12x36,
+        );
+        $localWorkedIntervals = array_map(
+            fn (WorkInterval $w) => new WorkInterval(
+                CarbonImmutable::parse($w->start->format('Y-m-d H:i:s'), $tz),
+                CarbonImmutable::parse($w->end->format('Y-m-d H:i:s'), $tz),
+                $w->type,
+                $w->isBreak,
+                $w->description,
+            ),
+            $workedIntervals
+        );
+        $localBreakIntervals = array_map(
+            fn (WorkInterval $b) => new WorkInterval(
+                CarbonImmutable::parse($b->start->format('Y-m-d H:i:s'), $tz),
+                CarbonImmutable::parse($b->end->format('Y-m-d H:i:s'), $tz),
+                $b->type,
+                $b->isBreak,
+                $b->description,
+            ),
+            $breakIntervals
+        );
+
+        $dayEligibleForPartial = $hasAuthorizedSchedule
+            && ! $isFutureDay
+            && ! $isIncomplete
+            && ! $isInProgressDay
+            && ! $hasUndefinedFlexibleShift;
+
+        $dayEligibleForOffset = $hasAuthorizedSchedule
+            && ! $isIncomplete
+            && ! $isInProgressDay
+            && ! $hasUndefinedFlexibleShift;
+
+        $coverage = $coverageService->resolve(
+            records: $records,
+            planned: $scheduledMinutes,
+            eligible: $hasAuthorizedSchedule && ! $isIncomplete && ! $isInProgressDay
+                && $workedMinutes === 0 && ! $punchesToCalculate && ! $hasUndefinedFlexibleShift,
+            hasShift: $hasActiveWorkingShift || $hasPrevShiftOverlap,
+            treatments: $approvedTreatments,
+            timezone: $tz,
+            shiftCrossesBoundary: $shiftCrossesBoundary,
+            dayEligibleForPartial: $dayEligibleForPartial,
+            workedMinutes: $workedMinutes,
+            expectedIntervals: $expectedWorkIntervals,
+            workedIntervals: $localWorkedIntervals,
+            breakIntervals: $localBreakIntervals,
+            shiftBreakMinutes: $hasActiveWorkingShift ? (int) $shift->break_minutes : 0,
+            shiftSpan: $shiftSpan,
+            prevShiftSpan: $prevShiftSpan,
+            dayEligibleForOffset: $dayEligibleForOffset,
+        );
+        $scheduledMinutes = $coverage['scheduled'];
+        $justifiedMinutes = $coverage['justified'];
+        $compensatedMinutes = (int) ($coverage['compensated'] ?? 0);
+        if ($coverage['conflict']) {
+            $reviewReason = 'Ocorrência aprovada exige conciliação.';
+            $treatmentNotes[] = $reviewReason;
+            $hasAuthorizedSchedule = false;
+            if ($workedMinutes === 0 && $scheduledMinutes > 0 && ! $isFutureDay && $justifiedAbsence !== null) {
+                $absenceMinutes = $scheduledMinutes;
+            }
+        } elseif ($coverage['applied']) {
+            $isCompensatoryCoverage = (bool) ($coverage['applied']['compensatory'] ?? false);
+            $isPartialCoverage = (bool) ($coverage['applied']['partial'] ?? false);
+            if ($isCompensatoryCoverage) {
+                if (! $isFutureDay) {
+                    if ($scheduledMinutes === 0) {
+                        $ordinaryMinutes = 0;
+                        $overtimeMinutes = 0;
+                        $lateMinutes = 0;
+                        $earlyLeaveMinutes = 0;
+                        $toleratedMinutes = 0;
+                        $absenceMinutes = 0;
+                    } elseif ($workedMinutes === 0) {
+                        $ordinaryMinutes = 0;
+                        $overtimeMinutes = 0;
+                        $lateMinutes = 0;
+                        $earlyLeaveMinutes = 0;
+                        $toleratedMinutes = 0;
+                        $absenceMinutes = max(0, $scheduledMinutes - $justifiedMinutes);
+                    } else {
+                        $absenceMinutes = 0;
+                        $overtimeMinutes = 0;
+                        $earlyLeaveMinutes = 0;
+                        $functionalNet = $workedMinutes + $justifiedMinutes - $scheduledMinutes;
+                        if ($functionalNet >= 0) {
+                            $ordinaryMinutes = $workedMinutes;
+                            $lateMinutes = 0;
+                            $toleratedMinutes = 0;
+                        } else {
+                            $residual = abs($functionalNet);
+                            $toleratedResidual = $laborPolicy->applyPunchTolerance($residual);
+                            if ($toleratedResidual === 0) {
+                                $ordinaryMinutes = $scheduledMinutes;
+                                $lateMinutes = 0;
+                                $toleratedMinutes = $residual;
+                            } else {
+                                $ordinaryMinutes = $workedMinutes;
+                                $lateMinutes = $residual;
+                                $toleratedMinutes = 0;
+                            }
+                        }
+                    }
+                }
+                $label = $coverage['applied']['label'] ?? 'Folga compensatória';
+                $treatmentNotes[] = sprintf(
+                    '%s (%s — origem %s).',
+                    $label,
+                    CalculatedJourney::formatMinutes($compensatedMinutes),
+                    $coverage['applied']['settlement_id'] ?? 'N/D'
+                );
+            } elseif ($isPartialCoverage) {
+                if ($workedMinutes === 0) {
+                    $absenceMinutes = min($absenceMinutes, max(0, $scheduledMinutes - $justifiedMinutes));
+                } elseif ($justifiedMinutes > 0 && $scheduledMinutes > 0) {
+                    $functionalNet = $workedMinutes + $justifiedMinutes - $scheduledMinutes;
+                    $absenceMinutes = 0;
+                    $earlyLeaveMinutes = 0;
+                    if ($functionalNet >= 0) {
+                        $lateMinutes = 0;
+                        $toleratedMinutes = 0;
+                    } else {
+                        $residual = abs($functionalNet);
+                        $toleratedResidual = $laborPolicy->applyPunchTolerance($residual);
+                        if ($toleratedResidual === 0) {
+                            $lateMinutes = 0;
+                            $toleratedMinutes = $residual;
+                        } else {
+                            $lateMinutes = $residual;
+                            $toleratedMinutes = 0;
+                        }
+                    }
+                }
+                $label = $coverage['applied']['label'] ?? 'Justificativa parcial';
+                $treatmentNotes[] = sprintf('%s (justificativa parcial: %s).', $label, CalculatedJourney::formatMinutes($justifiedMinutes));
+            } else {
+                $absenceMinutes = min($absenceMinutes, max(0, $scheduledMinutes - $justifiedMinutes));
+                $label = $coverage['applied']['label'] ?? ($coverage['applied']['vacation'] ? 'Férias' : 'Ocorrência integral');
+                $effectLabel = match ($coverage['applied']['effect']) {
+                    'suspend' => 'previsão dispensada',
+                    'justify' => 'ausência justificada',
+                    'preserve' => 'obrigação mantida',
+                    default => 'autorizada',
+                };
+                $treatmentNotes[] = sprintf('%s (%s).', $label, $effectLabel);
+            }
+        }
+
         // 12. Apuração Analítica, Classificação e Destinação de Horas (WorkTimeSettlementService)
         // Formaliza a separação dos quatro conceitos do domínio:
         // 1. Apuração (fatos analíticos de previstas, trabalhadas e saldo)
@@ -1046,6 +1272,7 @@ class CalculateDailyJourneyAction
             scheduledMinutes: $scheduledMinutes,
             workedMinutes: $workedMinutes,
             grossDifferenceMinutes: $workedMinutes - $scheduledMinutes,
+            justifiedMinutes: $justifiedMinutes,
             grossOvertimeMinutes: $hasSchedule ? $overtimeMinutes : $workedMinutes,
             grossLateMinutes: $lateMinutes,
             grossEarlyLeaveMinutes: $earlyLeaveMinutes,
@@ -1173,12 +1400,118 @@ class CalculateDailyJourneyAction
             settlementNotes: $destinacaoResult->notes,
             settlementSummary: $settlementSummary,
             toleratedMinutes: $toleratedMinutes ?: ($classificacaoResult->toleratedMinutes ?? 0),
-            justifiedMinutes: $classificacaoResult->justifiedMinutes ?? 0,
+            justifiedMinutes: $justifiedMinutes,
+            compensatedMinutes: $compensatedMinutes,
+            originalScheduledMinutes: $originalScheduledMinutes,
+            occurrence: $coverage['applied'],
+            occurrenceConflict: $coverage['conflict'],
+            pendingOccurrence: $coverage['pending'],
             isFuture: $isFutureDay,
             isInProgress: $isInProgressDay,
             identifiedShiftTurn: $identifiedShiftTurn,
             identifiedShiftTurnLabel: $identifiedShiftTurnLabel,
             reviewReason: $reviewReason,
+            previewIntervals: $prefetch?->readOnly ? $workedIntervals : [],
         );
+    }
+
+    /**
+     * Constrói os intervalos físicos esperados de trabalho no fuso do estabelecimento,
+     * excluindo intervalos intrajornada configurados e respeitando suspensões ou reduções
+     * parciais do calendário laboral.
+     *
+     * @param  array<int, array<string, mixed>>  $expectedPeriods
+     * @return list<WorkInterval>
+     */
+    private function buildExpectedWorkIntervals(
+        string $dateStr,
+        string $timezone,
+        bool $hasSchedule,
+        int $scheduledMinutes,
+        array $expectedPeriods,
+        ?ShiftAssignment $shift,
+        ?WorkInterval $shiftSpan,
+        ResolvedCalendarDay $calendarDay,
+        bool $is12x36,
+    ): array {
+        if (! $hasSchedule || $scheduledMinutes <= 0) {
+            return [];
+        }
+
+        if ($shift !== null && $shiftSpan !== null) {
+            if ($shift->break_minutes > 0) {
+                return [];
+            }
+
+            $intervals = [$shiftSpan];
+        } else {
+            $intervals = [];
+            foreach ($expectedPeriods as $period) {
+                $pStart = substr((string) ($period['start'] ?? ''), 0, 5);
+                $pEnd = substr((string) ($period['end'] ?? ''), 0, 5);
+                if (! $pStart || ! $pEnd) {
+                    continue;
+                }
+                $startDt = CarbonImmutable::parse($dateStr.' '.$pStart.':00', $timezone);
+                $endDt = CarbonImmutable::parse($dateStr.' '.$pEnd.':00', $timezone);
+                if (strcmp($pStart, $pEnd) > 0) {
+                    $endDt = $endDt->addDay();
+                }
+                if ($endDt->gt($startDt)) {
+                    $intervals[] = new WorkInterval($startDt, $endDt, 'expected');
+                }
+            }
+        }
+
+        if ($intervals === [] || $is12x36 || empty($calendarDay->appliedEvents)) {
+            return $intervals;
+        }
+
+        $dominantEvent = $calendarDay->appliedEvents[0];
+        $behavior = $dominantEvent->work_behavior;
+
+        if ($behavior->suspendsWork()) {
+            if ($dominantEvent->all_day) {
+                return [];
+            }
+            if ($calendarDay->specialStart && $calendarDay->specialEnd) {
+                $cutStart = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialStart.':00', $timezone);
+                $cutEnd = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialEnd.':00', $timezone);
+                if ($cutEnd->gt($cutStart)) {
+                    $remaining = [];
+                    foreach ($intervals as $interval) {
+                        if (! $interval->overlaps($cutStart, $cutEnd)) {
+                            $remaining[] = $interval;
+
+                            continue;
+                        }
+                        if ($interval->start->lt($cutStart)) {
+                            $remaining[] = new WorkInterval($interval->start, $cutStart, 'expected');
+                        }
+                        if ($interval->end->gt($cutEnd)) {
+                            $remaining[] = new WorkInterval($cutEnd, $interval->end, 'expected');
+                        }
+                    }
+
+                    return $remaining;
+                }
+            }
+        } elseif ($behavior === WorkBehavior::ReducedWorkday && ! $dominantEvent->all_day && $calendarDay->specialStart && $calendarDay->specialEnd) {
+            $winStart = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialStart.':00', $timezone);
+            $winEnd = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialEnd.':00', $timezone);
+            if ($winEnd->gt($winStart)) {
+                $clipped = [];
+                foreach ($intervals as $interval) {
+                    $inter = $interval->intersection($winStart, $winEnd);
+                    if ($inter !== null) {
+                        $clipped[] = $inter;
+                    }
+                }
+
+                return $clipped;
+            }
+        }
+
+        return $intervals;
     }
 }

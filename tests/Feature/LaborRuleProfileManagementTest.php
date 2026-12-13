@@ -578,11 +578,16 @@ class LaborRuleProfileManagementTest extends TestCase
         $config = ['holiday_treatment' => 'normal', 'legacy_option' => ['preservar'], 'allowed_modalities' => ['standard', '12x36']];
         $draft = LaborRuleProfile::createMunicipalStatutoryProfile('Versão inicial', 'inicial', 'Ato fictício',
             attributes: ['approval_status' => LaborRuleApprovalStatus::Draft, 'configuration' => $config]);
+        $storedConfig = $draft->refresh()->configuration;
 
         $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles')
             ->call('openEditDraftModal', $draft->id)->set('name', 'Versão revisada')->call('save')->assertHasNoErrors();
         $this->assertSame('Versão revisada', $draft->refresh()->name);
-        $this->assertSame($config, $draft->configuration);
+        $this->assertSame($storedConfig, $draft->configuration);
+        $actual = $draft->configuration;
+        ksort($config);
+        ksort($actual);
+        $this->assertSame($config, $actual);
 
         $page->call('openEditDraftModal', $draft->id);
         $draft->approve($this->adminUser);
@@ -595,7 +600,7 @@ class LaborRuleProfileManagementTest extends TestCase
     {
         $this->travelTo(Carbon::parse('2026-10-12'));
         $parent = LaborRuleProfile::createMunicipalStatutoryProfile('Versão anterior', 'anterior', 'Ato fictício');
-        $snapshot = $parent->snapshot();
+        $snapshot = $parent->refresh()->snapshot();
         $page = Livewire::actingAs($this->adminUser)->test('admin.labor-rule-profiles')
             ->call('openCreateNextVersionModal', $parent->id)->assertSet('allowed_modalities', ['standard'])
             ->set('effective_from', '2026-09-01')->call('save')->assertHasNoErrors();

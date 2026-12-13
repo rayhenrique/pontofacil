@@ -5,6 +5,8 @@ namespace App\Domain\PTRP\Actions;
 use App\Domain\PTRP\Enums\TimeBankClosingMode;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Services\MonthlyAttendanceReviewService;
+use App\Domain\PTRP\Services\MonthlyJourneyBatchService;
+use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Domain\Settlement\Enums\SettlementModality;
 use App\Domain\Settlement\Enums\SettlementOriginType;
 use App\Domain\Settlement\Enums\WorkTimeSettlementStatus;
@@ -16,6 +18,7 @@ use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
 use App\Models\Company;
 use App\Models\Employee;
+use App\Models\EmployeeOccurrence;
 use App\Models\Establishment;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\ShiftAssignment;
@@ -62,8 +65,9 @@ class CloseMonthlyPeriodAction
         $periodEnd = Carbon::createFromDate($year, $month, 1)->endOfMonth();
 
         return DB::transaction(function () use ($year, $month, $closedBy, $notes, $periodStart, $periodEnd) {
-            // Serializa com o calendário mesmo quando ainda não existe linha para a competência.
-            Company::query()->sharedLock()->first(['id']);
+            // Trava exclusiva na empresa serializa fechamento com escritas concorrentes
+            // (calendário, ocorrências e tratamentos) mesmo sem linha prévia da competência.
+            Company::query()->lockForUpdate()->first(['id']);
 
             $lockedPeriod = ClosedPeriod::where('year', $year)
                 ->where('month', $month)
@@ -92,6 +96,11 @@ class CloseMonthlyPeriodAction
                     $year,
                     $pendingTreatmentsCount
                 ));
+            }
+
+            if (EmployeeOccurrence::where('status', TreatmentEventStatus::Pending)
+                ->where('start_date', '<=', $periodEnd->toDateString())->where('end_date', '>=', $periodStart->toDateString())->exists()) {
+                throw new \DomainException('Existem solicitações de ocorrência pendentes nesta competência.');
             }
 
             $overview = app(MonthlyAttendanceReviewService::class)
@@ -163,7 +172,8 @@ class CloseMonthlyPeriodAction
             // 2. Apurar e Congelar os dados de cada trabalhador
             $employees = Employee::with(['user', 'sector.establishment.company', 'workSchedule'])->get();
 
-            $calculateJourneyAction = app(CalculateDailyJourneyAction::class);
+            $batch = app(MonthlyJourneyBatchService::class)->forCompetence($employees, $year, $month);
+            $privacy = app(TreatmentPrivacyService::class);
             $recordTimeBankTxAction = app(RecordTimeBankTransactionAction::class);
 
             $totalPunchesCount = 0;
@@ -257,8 +267,20 @@ class CloseMonthlyPeriodAction
 
                 for ($day = 1; $day <= $daysInMonth; $day++) {
                     $dayDate = Carbon::createFromDate($year, $month, $day);
-                    $calculated = $calculateJourneyAction->execute($employee, $dayDate);
+                    $calculated = $batch->journeyFor($employee, $dayDate);
+                    if ($calculated->occurrenceConflict || $calculated->pendingOccurrence) {
+                        throw new \DomainException('Concilie as ocorrências antes de fechar a competência.');
+                    }
                     $journeyArray = $calculated->toArray();
+                    $dayTreatments = $batch->approvedTreatmentsFor($employee, $dayDate->toDateString());
+                    if (! empty($journeyArray['treatment_notes']) && $dayTreatments->contains(fn ($t) => $privacy->isClinical($t))) {
+                        $journeyArray['treatment_notes'] = array_map(
+                            static fn (string $note): string => str_starts_with($note, 'Ausência integral abonada/justificada:')
+                                ? 'Ausência integral abonada/justificada: Atestado médico / justificativa clínica (conteúdo restrito — LGPD).'
+                                : $note,
+                            $journeyArray['treatment_notes']
+                        );
+                    }
                     $journeysData[] = $journeyArray;
 
                     $empPunchesCount += count($journeyArray['effective_punches'] ?? []);
@@ -279,11 +301,12 @@ class CloseMonthlyPeriodAction
                     'id' => $t->id,
                     'type' => $t->type->value,
                     'effective_at' => $t->effective_at->toDateTimeString(),
-                    'reason_text' => $t->reason_text,
+                    'reason_text' => $privacy->isClinical($t) ? $privacy->administrativeSummary($t) : $t->reason_text,
                     'reference_punch_id' => $t->reference_punch_id,
                 ])->values()->all();
 
                 $totalTreatmentsCount += count($treatmentsData);
+                $occurrencesSnapshot = $batch->occurrenceSnapshotFor($employee);
 
                 // g) Snapshot e movimentação de Banco de Horas (21.0 - saldo estritamente até o fim da competência)
                 // g) Snapshot e movimentação de Banco de Horas e Destinação Auditável (WorkTimeSettlement)
@@ -357,10 +380,25 @@ class CloseMonthlyPeriodAction
                             // Saldo transportado no banco de horas registrado como settlement de transporte (sem criar quitação documental fictícia)
                             $hasCarryOver = $existingSettlements->contains(fn ($s) => $s->settlement_type === WorkTimeSettlementType::CarryOver);
                             if (! $hasCarryOver) {
-                                $alreadyDestinedMinutes = (int) $existingSettlements
+                                $nonCarryOver = $existingSettlements
                                     ->where('settlement_type', '!=', WorkTimeSettlementType::CarryOver)
+                                    ->whereNull('reversal_of_id');
+                                $debitedIds = $nonCarryOver->isEmpty()
+                                    ? []
+                                    : array_flip(
+                                        TimeBankTransaction::where('time_bank_account_id', $account->id)
+                                            ->where('source_type', WorkTimeSettlement::class)
+                                            ->whereIn('source_id', $nonCarryOver->pluck('id')->all())
+                                            ->where('reference_date', '<=', $periodEnd->toDateString())
+                                            ->pluck('source_id')
+                                            ->all()
+                                    );
+                                $alreadyDestinedMinutes = (int) $nonCarryOver
+                                    ->reject(fn ($s) => isset($debitedIds[(string) $s->id]))
                                     ->sum('minutes');
-                                $remainingToCarryOver = $balanceAtClosing - $alreadyDestinedMinutes;
+                                $remainingToCarryOver = $balanceAtClosing > 0
+                                    ? max(0, $balanceAtClosing - max(0, $alreadyDestinedMinutes))
+                                    : min(0, $balanceAtClosing - min(0, $alreadyDestinedMinutes));
 
                                 if ($remainingToCarryOver !== 0) {
                                     $settlementManager->createSettlement([
@@ -459,6 +497,7 @@ class CloseMonthlyPeriodAction
                     'rule_profile' => $ruleProfileSnapshot,
                     'journey' => $journeysData,
                     'treatments' => $treatmentsData,
+                    'occurrences' => $occurrencesSnapshot,
                     'time_bank' => $timeBankSnapshot,
                     'calendar' => $calendarSnapshotData,
                 ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -477,6 +516,7 @@ class CloseMonthlyPeriodAction
                     'rule_profile_snapshot' => $ruleProfileSnapshot,
                     'journey_snapshot' => $journeysData,
                     'treatment_snapshot' => $treatmentsData,
+                    'occurrence_snapshot' => $occurrencesSnapshot,
                     'time_bank_snapshot' => $timeBankSnapshot,
                     'calendar_snapshot' => $calendarSnapshotData,
                     'snapshot_hash' => $empSnapshotHash,

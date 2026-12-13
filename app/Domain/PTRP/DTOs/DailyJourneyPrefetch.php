@@ -61,6 +61,10 @@ class DailyJourneyPrefetch
         ?Collection $prevDayTreatments = null,
         ?Collection $nextDayTreatments = null,
         ?Collection $calendarEvents = null,
+        public bool $readOnly = false,
+        public ?array $occurrences = null,
+        public ?array $nextDayOccurrences = null,
+        public ?\Closure $priorShiftResolver = null,
     ) {
         $this->legacyEntries = $legacyEntries ?? collect();
         $this->prevDayPunches = $prevDayPunches ?? collect();

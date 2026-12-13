@@ -6,6 +6,8 @@ use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Services\TreatmentPrivacyService;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
+use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\TreatmentEvent;
 use App\Models\User;
@@ -36,6 +38,12 @@ class CancelTreatmentEventAction
         }
 
         return DB::transaction(function () use ($event, $actor, $trimmedReason) {
+            Company::query()->sharedLock()->first(['id']);
+            $employeeId = $event->employee_id ?? $event->employment_id;
+            if ($employeeId !== null) {
+                Employee::whereKey($employeeId)->lockForUpdate()->first(['id']);
+            }
+
             /** @var TreatmentEvent $lockedEvent */
             $lockedEvent = TreatmentEvent::where('id', $event->id)
                 ->lockForUpdate()

@@ -25,6 +25,7 @@ class WorkTimeApuracaoResult
         public bool $hasSchedule = true,
         public bool $isDayOff = false,
         public bool $isHoliday = false,
+        public int $justifiedMinutes = 0,
     ) {}
 
     public function isPositive(): bool
@@ -42,6 +43,11 @@ class WorkTimeApuracaoResult
         return $this->grossDifferenceMinutes === 0;
     }
 
+    public function functionalDifferenceMinutes(): int
+    {
+        return $this->grossDifferenceMinutes + $this->justifiedMinutes;
+    }
+
     public function toArray(): array
     {
         return [
@@ -49,6 +55,8 @@ class WorkTimeApuracaoResult
             'scheduled_minutes' => $this->scheduledMinutes,
             'worked_minutes' => $this->workedMinutes,
             'gross_difference_minutes' => $this->grossDifferenceMinutes,
+            'justified_minutes' => $this->justifiedMinutes,
+            'functional_difference_minutes' => $this->functionalDifferenceMinutes(),
             'gross_overtime_minutes' => $this->grossOvertimeMinutes,
             'gross_late_minutes' => $this->grossLateMinutes,
             'gross_early_leave_minutes' => $this->grossEarlyLeaveMinutes,

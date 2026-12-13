@@ -18,6 +18,7 @@ use App\Enums\ShiftStatus;
 use App\Models\CalendarEvent;
 use App\Models\Company;
 use App\Models\Employee;
+use App\Models\EmployeeLaborRuleProfileAssignment;
 use App\Models\Establishment;
 use App\Models\LaborRuleProfile;
 use App\Models\PunchEvent;
@@ -50,6 +51,18 @@ use Illuminate\Support\Facades\Schema;
  */
 class MonthlyBatchContext
 {
+    /** @var array<string, CalculatedJourney> */
+    private array $emptyReportDays = [];
+
+    /** @var Collection<int, ShiftAssignment>|null */
+    private ?Collection $priorShifts = null;
+
+    /** @var array<int, array<string, list<array<string, mixed>>>> */
+    private array $occurrences = [];
+
+    /** @var array<int, list<array<string, mixed>>> */
+    private array $boundaryNextDayPartials = [];
+
     /** @var Collection<int, Employee> */
     public readonly Collection $employees;
 
@@ -89,6 +102,9 @@ class MonthlyBatchContext
     /** @var Collection<int, LaborRuleProfile> */
     protected Collection $allRuleProfiles;
 
+    /** @var Collection<int, Collection<int, EmployeeLaborRuleProfileAssignment>> */
+    private Collection $profileAssignments;
+
     /** @var Collection<int, WorkTimeSettlementPolicy> */
     protected Collection $allSettlementPolicies;
 
@@ -109,7 +125,7 @@ class MonthlyBatchContext
     /** @var array<int, array<string, ?WorkSchedule>> */
     protected array $scheduleCache = [];
 
-    /** @var array<int, array<string, ?LaborRuleProfile>> */
+    /** @var array<string, array<string, ?LaborRuleProfile>> */
     protected array $ruleProfileCache = [];
 
     /** @var array<int, array<string, WorkTimeSettlementPolicy>> */
@@ -157,28 +173,55 @@ class MonthlyBatchContext
     /**
      * Apura a jornada de um dia usando exclusivamente dados pré-carregados.
      */
-    public function journeyFor(Employee $employee, CarbonInterface $date): CalculatedJourney
+    public function journeyFor(Employee $employee, CarbonInterface $date, bool $forReport = false): CalculatedJourney
     {
         $prefetch = $this->prefetchFor($employee, $date);
         $dateStr = $date->format('Y-m-d');
 
-        return app(CalculateDailyJourneyAction::class)->execute(
+        $policy = $this->settlementPolicyFor($employee, $date);
+        $punches = $this->punchesByEmployeeDate[$employee->id][$dateStr] ?? collect();
+        $treatments = $this->treatmentsByEmployeeDate[$employee->id][$dateStr] ?? collect();
+        $key = null;
+        if ($forReport && $punches->isEmpty() && $treatments->isEmpty()
+            && ! $prefetch->shift && ! $prefetch->prevShift && $prefetch->establishment
+            && ! $prefetch->occurrences && ! $prefetch->nextDayOccurrences
+            && $prefetch->legacyEntries->isEmpty()
+            && $prefetch->prevDayPunches->isEmpty() && $prefetch->nextDayPunches->isEmpty()
+            && $prefetch->prevDayTreatments->isEmpty() && $prefetch->nextDayTreatments->isEmpty()) {
+            // Calendário e fuso são comuns ao estabelecimento e à data dentro deste lote.
+            $key = implode('|', [
+                $dateStr, $prefetch->establishment->id, $employee->legal_regime?->value,
+                $prefetch->resolvedSchedule?->id, $prefetch->prevDaySchedule?->id,
+                $prefetch->ruleProfile?->id, spl_object_id($policy),
+            ]);
+            if (isset($this->emptyReportDays[$key])) {
+                return clone $this->emptyReportDays[$key];
+            }
+        }
+
+        $journey = app(CalculateDailyJourneyAction::class)->execute(
             $employee,
             $date,
             null,
             null,
-            $this->settlementPolicyFor($employee, $date),
-            $this->punchesByEmployeeDate[$employee->id][$dateStr] ?? collect(),
-            $this->treatmentsByEmployeeDate[$employee->id][$dateStr] ?? collect(),
+            $policy,
+            $punches,
+            $treatments,
             null,
             $prefetch,
         );
+
+        if ($key !== null && count($this->emptyReportDays) < 256) {
+            $this->emptyReportDays[$key] = clone $journey;
+        }
+
+        return $journey;
     }
 
     /**
      * Monta o pré-carregamento diário para o motor.
      */
-    public function prefetchFor(Employee $employee, CarbonInterface $date): DailyJourneyPrefetch
+    public function prefetchFor(Employee $employee, CarbonInterface $date, ?LaborRuleProfile $previewProfile = null): DailyJourneyPrefetch
     {
         $dateStr = $date->format('Y-m-d');
         $prevStr = $date->copy()->subDay()->format('Y-m-d');
@@ -195,6 +238,9 @@ class MonthlyBatchContext
         }
 
         $establishment = $this->establishmentFor($employee);
+        $nextDayOccurrences = $nextStr <= $this->endDate->format('Y-m-d')
+            ? ($this->occurrences[$employee->id][$nextStr] ?? [])
+            : ($this->boundaryNextDayPartials[$employee->id] ?? []);
 
         return new DailyJourneyPrefetch(
             shiftResolved: true,
@@ -203,7 +249,10 @@ class MonthlyBatchContext
             resolvedSchedule: $this->scheduleFor($employee, $date),
             establishment: $establishment,
             ruleProfileResolved: true,
-            ruleProfile: $this->ruleProfileFor($employee, $date),
+            ruleProfile: $previewProfile ?? $this->ruleProfileFor($employee, $date),
+            readOnly: $previewProfile !== null,
+            occurrences: $this->occurrences[$employee->id][$dateStr] ?? [],
+            nextDayOccurrences: $nextDayOccurrences,
             legacyResolved: true,
             legacyEntries: $employee->user_id !== null
                 ? ($this->legacyByUserDate[$employee->user_id][$dateStr] ?? collect())
@@ -216,7 +265,36 @@ class MonthlyBatchContext
             prevDayTreatments: $this->rangeTreatmentsByEmployeeDate[$employee->id][$prevStr] ?? collect(),
             nextDayTreatments: $this->rangeTreatmentsByEmployeeDate[$employee->id][$nextStr] ?? collect(),
             calendarEvents: $this->calendarEventsFor($establishment, $dateStr),
+            priorShiftResolver: fn (CarbonInterface $entry, ?ShiftAssignment $current) => $this->lastPriorShift($employee, $entry, $current),
         );
+    }
+
+    private function lastPriorShift(Employee $employee, CarbonInterface $entry, ?ShiftAssignment $current): ?ShiftAssignment
+    {
+        $latest = null;
+        $localEntry = $entry->format('Y-m-d H:i:s');
+        foreach ($this->allShiftsByEmployee[$employee->id] ?? [] as $shift) {
+            if ($shift->id === $current?->id || $shift->is_day_off || $shift->getRawOriginal('start_at_local') >= $localEntry
+                || ! in_array($shift->status, [ShiftStatus::Scheduled, ShiftStatus::Confirmed, ShiftStatus::Completed], true)) {
+                continue;
+            }
+            if (! $latest || $shift->start_at_local > $latest->start_at_local) {
+                $latest = $shift;
+            }
+        }
+
+        // O descanso pode começar antes da janela mensal. Buscar um único antecedente por vínculo.
+        $this->priorShifts ??= ShiftAssignment::whereIn('id', Employee::query()
+            ->whereKey($this->employees->keys()->all())
+            ->selectSub(ShiftAssignment::query()->select('id')->active()
+                ->whereColumn('shift_assignments.employee_id', 'employees.id')
+                ->where('is_day_off', false)
+                ->where('end_at_local', '<', $this->startDate->copy()->subDay())
+                ->latest('start_at_local')->limit(1), 'prior_id'))
+            ->get(['id', 'employee_id', 'start_at_local', 'end_at_local'])->keyBy('employee_id');
+        $prior = $this->priorShifts->get($employee->id);
+
+        return $prior && (! $latest || $prior->start_at_local > $latest->start_at_local) ? $prior : $latest;
     }
 
     /**
@@ -255,16 +333,26 @@ class MonthlyBatchContext
     {
         $dateStr = $date->format('Y-m-d');
 
-        if (array_key_exists($dateStr, $this->ruleProfileCache[$employee->id] ?? [])) {
-            return $this->ruleProfileCache[$employee->id][$dateStr];
+        $datedId = null;
+        foreach ($this->profileAssignments->get($employee->id, []) as $assignment) {
+            $until = $assignment->getRawOriginal('effective_until');
+            if (substr($assignment->getRawOriginal('effective_from'), 0, 10) <= $dateStr && (! $until || $until >= $dateStr)) {
+                $datedId = $assignment->labor_rule_profile_id;
+                break;
+            }
+        }
+        $key = json_encode([$employee->legal_regime, $employee->normative_entity, $datedId, $employee->labor_rule_profile_id], JSON_THROW_ON_ERROR);
+        if (array_key_exists($dateStr, $this->ruleProfileCache[$key] ?? [])) {
+            return $this->ruleProfileCache[$key][$dateStr];
         }
 
         $profile = null;
 
-        if ($employee->labor_rule_profile_id) {
-            $assigned = $this->allRuleProfiles->firstWhere('id', $employee->labor_rule_profile_id);
-            if ($assigned && $assigned->isApproved() && $assigned->isEffectiveAt($date)) {
+        foreach (array_filter([$datedId, $employee->labor_rule_profile_id]) as $id) {
+            $assigned = $this->allRuleProfiles->get($id);
+            if ($assigned && $employee->isProfileCompatible($assigned, $date)) {
                 $profile = $assigned;
+                break;
             }
         }
 
@@ -280,11 +368,16 @@ class MonthlyBatchContext
                 ?? $this->federalStatutoryProfile();
         }
 
-        if ($profile === null && $employee->legal_regime?->isStatutory()) {
-            $profile = $this->firstActiveProfileForRegime($employee->legal_regime, $date);
+        if ($profile === null && ($employee->legal_regime?->isStatutory() || $employee->legal_regime === LegalRegime::Other)) {
+            $candidates = $this->allRuleProfiles->filter(fn (LaborRuleProfile $candidate) => $candidate->legal_regime === $employee->legal_regime
+                && $candidate->isApproved() && $candidate->isEffectiveAt($date)
+                && (empty($employee->normative_entity) || $candidate->entity_name === null || $candidate->entity_name === $employee->normative_entity));
+            if ($candidates->count() === 1 && $employee->isProfileCompatible($candidates->first(), $date)) {
+                $profile = $candidates->first();
+            }
         }
 
-        return $this->ruleProfileCache[$employee->id][$dateStr] = $profile;
+        return $this->ruleProfileCache[$key][$dateStr] = $profile;
     }
 
     /**
@@ -408,6 +501,115 @@ class MonthlyBatchContext
     }
 
     /**
+     * Snapshot administrativo sanitizado das ocorrências aprovadas do colaborador no mês.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function occurrenceSnapshotFor(Employee $employee): array
+    {
+        $days = $this->occurrences[$employee->id] ?? [];
+        $boundary = $this->boundaryPartialsFor($employee);
+        if ($boundary !== []) {
+            $days[$this->endDate->copy()->addDay()->format('Y-m-d')] = $boundary;
+        }
+
+        return app(OccurrenceCoverageService::class)->snapshotFromResolvedDays($days);
+    }
+
+    /**
+     * Quantidade de ocorrências administrativas aprovadas distintas no mês.
+     */
+    public function approvedOccurrencesCountFor(Employee $employee): int
+    {
+        $ids = [];
+        foreach ($this->occurrences[$employee->id] ?? [] as $entries) {
+            foreach ($entries as $entry) {
+                if (($entry['status'] ?? null) === TreatmentEventStatus::Approved->value) {
+                    $ids[$entry['id']] = true;
+                }
+            }
+        }
+        foreach ($this->boundaryPartialsFor($employee) as $entry) {
+            if (($entry['status'] ?? null) === TreatmentEventStatus::Approved->value) {
+                $ids[$entry['id']] = true;
+            }
+        }
+
+        return count($ids);
+    }
+
+    /**
+     * Quantidade de solicitações de ocorrência pendentes distintas no mês.
+     */
+    public function pendingOccurrencesCountFor(Employee $employee): int
+    {
+        $ids = [];
+        foreach ($this->occurrences[$employee->id] ?? [] as $entries) {
+            foreach ($entries as $entry) {
+                if (($entry['status'] ?? null) === TreatmentEventStatus::Pending->value) {
+                    $ids[$entry['id']] = true;
+                }
+            }
+        }
+        foreach ($this->boundaryPartialsFor($employee) as $entry) {
+            if (($entry['status'] ?? null) === TreatmentEventStatus::Pending->value) {
+                $ids[$entry['id']] = true;
+            }
+        }
+
+        return count($ids);
+    }
+
+    /**
+     * Datas do mês em que existem ocorrências (aprovadas ou pendentes) para o colaborador.
+     *
+     * @return list<string>
+     */
+    public function occurrenceDatesFor(Employee $employee): array
+    {
+        $dates = array_keys($this->occurrences[$employee->id] ?? []);
+        if ($this->boundaryPartialsFor($employee) !== []) {
+            $endStr = $this->endDate->format('Y-m-d');
+            if (! in_array($endStr, $dates, true)) {
+                $dates[] = $endStr;
+            }
+        }
+
+        return $dates;
+    }
+
+    /**
+     * Justificativas parciais do 1º dia do mês seguinte que incidem sobre plantão noturno
+     * iniciado no último dia desta competência.
+     *
+     * @return list<array<string, mixed>>
+     */
+    protected function boundaryPartialsFor(Employee $employee): array
+    {
+        $candidates = $this->boundaryNextDayPartials[$employee->id] ?? [];
+        if ($candidates === []) {
+            return [];
+        }
+        $endDateStr = $this->endDate->format('Y-m-d');
+        $shift = $this->shiftsByEmployeeDate[$employee->id][$endDateStr] ?? null;
+        if ($shift === null || $shift->is_day_off) {
+            return [];
+        }
+        $nextDayStartStr = $this->endDate->copy()->addDay()->startOfDay()->format('Y-m-d H:i:s');
+        $shiftEndStr = $shift->end_at_local->format('Y-m-d H:i:s');
+        if ($shiftEndStr <= $nextDayStartStr) {
+            return [];
+        }
+
+        return array_values(array_filter(
+            $candidates,
+            fn (array $entry) => ($entry['partial'] ?? false) === true
+                && $entry['from'] < $shiftEndStr
+                && $entry['until'] > $nextDayStartStr
+        ));
+    }
+
+    /**
      * Fingerprint determinístico (SHA-256) dos insumos da apuração mensal
      * do servidor: competência, vínculo, marcações, tratamentos, escalas,
      * plantões, calendário e regras efetivamente resolvidas.
@@ -440,6 +642,15 @@ class MonthlyBatchContext
             'rule_profiles' => $this->buildRuleProfilesFingerprint($profileIds),
             'settlement_policies' => $this->buildSettlementPoliciesFingerprint($policyKeys),
         ];
+
+        if (isset($this->occurrences[$employee->id])) {
+            $payload['occurrences'] = $this->occurrences[$employee->id];
+        }
+
+        $boundaryPartials = $this->boundaryPartialsFor($employee);
+        if ($boundaryPartials !== []) {
+            $payload['boundary_next_day_occurrences'] = $boundaryPartials;
+        }
 
         return hash('sha256', json_encode(
             $this->canonicalize($payload),
@@ -829,6 +1040,18 @@ class MonthlyBatchContext
         $this->preloadTreatments($employeeIds, $rangeStart, $rangeEnd);
         $this->preloadLegacyEntries($userIds, $rangeStart, $rangeEnd);
         $this->preloadRuleProfiles();
+        $coverageService = app(OccurrenceCoverageService::class);
+        $this->occurrences = $coverageService->forPeriod($this->employees, $this->startDate, $this->endDate, $this->profileAssignments);
+        $endDateStr = $this->endDate->format('Y-m-d');
+        $nextDayStartStr = $this->endDate->copy()->addDay()->startOfDay()->format('Y-m-d H:i:s');
+        $boundaryEmployees = $this->employees->filter(function (Employee $emp) use ($endDateStr, $nextDayStartStr): bool {
+            $shift = $this->shiftsByEmployeeDate[$emp->id][$endDateStr] ?? null;
+
+            return $shift !== null && ! $shift->is_day_off && $shift->end_at_local->format('Y-m-d H:i:s') > $nextDayStartStr;
+        });
+        if ($boundaryEmployees->isNotEmpty()) {
+            $this->boundaryNextDayPartials = $coverageService->partialForDate($boundaryEmployees, $this->endDate->copy()->addDay());
+        }
         $this->preloadSettlementPolicies();
         $this->preloadCalendarEvents();
     }
@@ -877,7 +1100,7 @@ class MonthlyBatchContext
         }
 
         /** @var Collection<int, WorkScheduleAssignment> $assignments */
-        $assignments = WorkScheduleAssignment::with('workSchedule')
+        $assignments = WorkScheduleAssignment::query()
             ->whereIn('employee_id', $employeeIds)
             ->orderBy('effective_from', 'asc')
             ->get();
@@ -980,7 +1203,7 @@ class MonthlyBatchContext
             ->get([
                 'id', 'employee_id', 'employment_id', 'reference_punch_id',
                 'reference_time_entry_id', 'reference_source',
-                'type', 'status', 'effective_at', 'new_value_json', 'reason_text',
+                'type', 'status', 'effective_at', 'new_value_json', 'reason_code', 'reason_text', 'attachment_path',
             ]);
 
         $byEmployeeLink = [];
@@ -1047,7 +1270,14 @@ class MonthlyBatchContext
 
     protected function preloadRuleProfiles(): void
     {
-        $this->allRuleProfiles = LaborRuleProfile::orderBy('id', 'asc')->get();
+        $this->allRuleProfiles = LaborRuleProfile::orderBy('id', 'asc')->get()->keyBy('id');
+        $this->profileAssignments = EmployeeLaborRuleProfileAssignment::whereIn('employee_id', $this->employees->keys())
+            ->where('effective_from', '<=', $this->endDate->toDateTimeString())
+            ->where(fn ($query) => $query->whereNull('effective_until')->orWhere('effective_until', '>=', $this->startDate->toDateString()))
+            ->latest('effective_from')
+            ->get(['id', 'employee_id', 'labor_rule_profile_id', 'effective_from', 'effective_until'])
+            ->each(fn ($assignment) => $assignment->setRelation('laborRuleProfile', $this->allRuleProfiles->get($assignment->labor_rule_profile_id)))
+            ->groupBy('employee_id');
     }
 
     protected function preloadSettlementPolicies(): void
@@ -1075,7 +1305,7 @@ class MonthlyBatchContext
     {
         if (! $this->standardCltResolved) {
             $this->standardCltProfile = LaborRuleProfile::createStandardCltProfile();
-            $this->allRuleProfiles->push($this->standardCltProfile);
+            $this->allRuleProfiles->put($this->standardCltProfile->id, $this->standardCltProfile);
             $this->standardCltResolved = true;
         }
 
@@ -1089,7 +1319,7 @@ class MonthlyBatchContext
     {
         if (! $this->federalStatutoryResolved) {
             $this->federalStatutoryProfile = LaborRuleProfile::createFederalStatutoryProfile();
-            $this->allRuleProfiles->push($this->federalStatutoryProfile);
+            $this->allRuleProfiles->put($this->federalStatutoryProfile->id, $this->federalStatutoryProfile);
             $this->federalStatutoryResolved = true;
         }
 
@@ -1163,6 +1393,10 @@ class MonthlyBatchContext
 
         if (! $this->hasSettlementPoliciesTable) {
             return WorkTimeSettlementService::buildSafeUnconfiguredPolicy($regime);
+        }
+
+        if ($this->allSettlementPolicies->isEmpty()) {
+            return $this->resolveFallbackPolicy($date, $regime);
         }
 
         $establishmentId = $employee->sector?->establishment_id;

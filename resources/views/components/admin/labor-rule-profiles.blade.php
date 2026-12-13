@@ -1,5 +1,7 @@
 <?php
 
+use App\Domain\LaborRules\OccurrenceRules;
+use App\Domain\PTRP\Services\OccurrencePreviewService;
 use App\Enums\LaborRuleApprovalStatus;
 use App\Enums\LegalRegime;
 use App\Enums\UserRole;
@@ -85,6 +87,48 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
     #[Locked]
     public array $originalConfig = [];
 
+    public array $occurrenceRules = [];
+
+    public array $simulation = ['registration' => '', 'type' => 'vacation', 'from' => '', 'until' => '', 'start' => '', 'end' => '', 'source' => ''];
+
+    #[Locked]
+    public ?array $preview = null;
+
+    public function updatedSimulation(): void
+    {
+        $this->preview = null;
+    }
+
+    public function simulate(OccurrencePreviewService $service): void
+    {
+        abort_unless(config('occurrences.ui_enabled', false), 404);
+
+        $this->preview = null;
+        $data = $this->validate([
+            'simulation' => ['required', 'array:registration,type,from,until,start,end,source'],
+            'simulation.registration' => ['required', 'string', 'max:100'],
+            'simulation.type' => ['required', 'string'],
+            'simulation.from' => ['required', 'string'],
+            'simulation.until' => ['required', 'string'],
+            'simulation.start' => ['nullable', 'string'],
+            'simulation.end' => ['nullable', 'string'],
+            'simulation.source' => ['nullable', 'string'],
+        ])['simulation'];
+        $id = Employee::where('registration_number', trim($data['registration']))->value('id');
+        if (! $id) {
+            $this->addError('simulation.registration', 'Matrícula não encontrada.');
+
+            return;
+        }
+
+        $this->preview = $service->preview(
+            Auth::user(), $id, $data['type'], $data['from'], $data['until'],
+            $data['type'] === 'partial_certificate' ? ($data['start'] ?? null) : null,
+            $data['type'] === 'partial_certificate' ? ($data['end'] ?? null) : null,
+            $data['type'] === 'compensatory_rest' ? ($data['source'] ?? null) : null,
+        );
+    }
+
     // Revogação
     public string $revocation_reason = '';
 
@@ -115,6 +159,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
 
     public function updatedLegalRegime(string $value): void
     {
+        $this->occurrenceRules = [];
         $regime = LegalRegime::tryFrom($value);
         if ($regime) {
             $this->jurisdiction = $regime->defaultJurisdiction() ?? 'municipal';
@@ -169,6 +214,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
         $this->isCreatingVersion = true;
         $this->populateFromProfile($profile);
         $this->code = '';
+        $this->occurrenceRules = [];
         $this->allowed_modalities = array_values(array_intersect($this->allowed_modalities, ['standard']));
         $this->name = $profile->name . ' (Nova Versão)';
         $this->effective_from = Carbon::today()->startOfMonth()->addMonth()->format('Y-m-d');
@@ -330,12 +376,23 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
         ]);
 
         $config = $this->formConfig();
+        $occurrencesEnabled = config('occurrences.ui_enabled', false);
+        if ($occurrencesEnabled) {
+            $config['occurrence_rules'] = array_filter($this->occurrenceRules, fn ($value) => $value !== null && $value !== '');
+            OccurrenceRules::validate($config['occurrence_rules']);
+        }
+        if (! $occurrencesEnabled || (! $config['occurrence_rules'] && ! $this->editingProfileId && ! $this->isCreatingVersion)) {
+            unset($config['occurrence_rules']);
+        }
 
         try {
-            DB::transaction(function () use ($config, $user) {
+            DB::transaction(function () use ($config, $user, $occurrencesEnabled) {
                 if ($this->isCreatingVersion && $this->parentProfileId) {
                     $parent = LaborRuleProfile::approved()->lockForUpdate()->findOrFail($this->parentProfileId);
                     $config = $this->mergeConfig($parent, $config);
+                    if (! $occurrencesEnabled) {
+                        unset($config['occurrence_rules']);
+                    }
                     $newVersion = $parent->createNextVersion([
                         'name' => $this->name,
                         'legal_regime' => $this->legal_regime,
@@ -424,6 +481,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
             'holiday_treatment' => $this->holiday_treatment,
             'deduct_break_from_night' => (bool) $this->deduct_break_from_night,
             'allowed_modalities' => array_values($this->allowed_modalities),
+            'occurrence_rules' => $this->occurrenceRules,
         ];
     }
 
@@ -452,6 +510,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
         $this->effective_until = $profile->effective_until?->format('Y-m-d');
 
         $cfg = $profile->configuration ?? [];
+        $this->occurrenceRules = $cfg['occurrence_rules'] ?? [];
         $this->allowed_modalities = $cfg['allowed_modalities'] ?? ['standard'];
         $this->night_start_time = $cfg['night_start_time'] ?? '22:00';
         $this->night_end_time = $cfg['night_end_time'] ?? '05:00';
@@ -557,6 +616,9 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
 
         return [
             'profiles' => $profiles,
+            'essentialTypes' => OccurrenceRules::TYPES,
+            'subtypes' => OccurrenceRules::SUBTYPES,
+            'effects' => OccurrenceRules::EFFECTS,
             'modalities' => self::MODALITIES,
             'viewingProfile' => $viewingProfile,
             'linked' => $this->showViewModal && $viewingProfile
@@ -583,6 +645,67 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
             <button type="button" wire:click="openCreateModal" class="rounded-xl bg-indigo-600 px-4 py-2.5 font-semibold text-white hover:bg-indigo-700">Novo perfil</button>
         </div>
     </header>
+
+    @if (config('occurrences.ui_enabled', false))
+    <details class="rounded-xl border border-slate-200 bg-white p-4">
+        <summary class="cursor-pointer font-semibold text-indigo-800">Prévia de ocorrência</summary>
+        <p class="my-3">Use a matrícula e o perfil aprovado em cada data. A simulação não registra ocorrências nem movimenta o banco de horas.</p>
+        <form wire:submit="simulate" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <label>Matrícula<input required wire:model="simulation.registration" class="block w-full rounded-lg border-slate-300"></label>
+            <label>Modalidade
+                <select wire:model.live="simulation.type" class="block w-full rounded-lg border-slate-300">
+                    @foreach ($essentialTypes + $subtypes as $type => $label)
+                        <option value="{{ $type }}">{{ $label }}</option>
+                    @endforeach
+                </select>
+            </label>
+            <label>Primeiro dia<input required type="date" wire:model="simulation.from" class="block w-full rounded-lg border-slate-300"></label>
+            <label>Último dia<input required type="date" wire:model="simulation.until" class="block w-full rounded-lg border-slate-300"></label>
+            @if (($simulation['type'] ?? '') === 'partial_certificate')
+                <label>Início<input required type="time" wire:model="simulation.start" class="block w-full rounded-lg border-slate-300"></label>
+                <label>Fim<input required type="time" wire:model="simulation.end" class="block w-full rounded-lg border-slate-300"></label>
+            @elseif (($simulation['type'] ?? '') === 'compensatory_rest')
+                <label class="sm:col-span-2">Identificador da compensação aprovada<input wire:model="simulation.source" class="block w-full rounded-lg border-slate-300"></label>
+            @endif
+            <button type="submit" class="self-end rounded-lg bg-indigo-700 px-4 py-2 font-semibold text-white">Simular impacto</button>
+        </form>
+        @foreach ($errors->getMessages() as $field => $messages)
+            @if (str_starts_with($field, 'simulation') || in_array($field, ['start', 'end', 'from', 'until', 'source', 'type'], true))
+                <p role="alert" class="mt-2 text-red-700">{{ $messages[0] }}</p>
+            @endif
+        @endforeach
+        @if ($preview)
+            <div wire:dirty.remove wire:target="simulation" class="mt-4 overflow-x-auto" aria-live="polite">
+                <p>Competências afetadas · {{ implode(', ', $preview['competences']) }}</p>
+                @if ($preview['closed'])
+                    <p class="font-semibold text-amber-800">Simulação bloqueada por competência fechada · {{ implode(', ', $preview['closed']) }}</p>
+                @else
+                    <table class="mt-2 w-full text-left text-xs">
+                        <caption class="mb-2 text-left">Minutos antes das tolerâncias e da destinação. O bruto desconta a previsão simulada do trabalho. O saldo inclui a justificativa. Traço indica resultado indisponível.</caption>
+                        <thead><tr>
+                            @foreach (['Dia', 'Perfil', 'Efeito', 'Previsão original', 'Trabalho', 'Previsão simulada', 'Justificativa', 'Falta', 'Bruto', 'Saldo', 'Alertas'] as $label)
+                                <th class="p-2">{{ $label }}</th>
+                            @endforeach
+                        </tr></thead>
+                        <tbody>
+                            @foreach ($preview['days'] as $row)
+                                <tr class="border-t border-slate-200">
+                                    <td class="whitespace-nowrap p-2">{{ $row['date'] }}</td>
+                                    <td class="p-2">{{ $row['profile'] ?? '—' }}</td>
+                                    <td class="p-2">{{ $effects[$row['effect'] ?? ''] ?? '—' }} {{ $row['source'] ?? '' }}</td>
+                                    @foreach (['before', 'worked', 'scheduled', 'justified', 'absence', 'gross', 'balance'] as $metric)
+                                        <td class="p-2 tabular-nums">{{ $row[$metric] ?? '—' }}</td>
+                                    @endforeach
+                                    <td class="p-2 text-amber-800">{{ implode(' ', $row['warnings']) }}</td>
+                                </tr>
+                            @endforeach
+                        </tbody>
+                    </table>
+                @endif
+            </div>
+        @endif
+    </details>
+    @endif
 
     @if (session()->has('message'))
         <p role="status" class="rounded-xl bg-emerald-50 p-3 text-emerald-900">{{ session('message') }}</p>
@@ -782,6 +905,32 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
                         <p class="text-xs text-slate-600">Plantões exigem perfil aprovado, compatível e vigente. O perfil CLT padrão não autoriza 24×72. As tolerâncias por marcação e por dia são da escala.</p>
                     </fieldset>
 
+                    @if (config('occurrences.ui_enabled', false))
+                    <fieldset class="rounded-xl border border-slate-200 p-3">
+                        <legend class="font-bold text-slate-900">Ocorrências para simulação</legend>
+                        <p>Habilite apenas efeitos amparados pelo fundamento e pela vigência desta versão. Opções em branco geram pendência normativa.</p>
+                        @error('occurrenceRules') <p role="alert" class="text-red-700">{{ $message }}</p> @enderror
+                        @foreach (['Essenciais' => $essentialTypes, 'Avançadas · licenças e afastamentos' => $subtypes] as $group => $types)
+                            <details @if ($loop->first) open @endif class="mt-3">
+                                <summary class="cursor-pointer font-semibold text-indigo-800">{{ $group }}</summary>
+                                <div class="mt-2 grid gap-2 sm:grid-cols-2">
+                                    @foreach ($types as $type => $label)
+                                        <label>{{ $label }}
+                                            <select wire:model="occurrenceRules.{{ $type }}" class="block w-full rounded-lg border-slate-300 text-sm">
+                                                <option value="">Não configurado</option>
+                                                @foreach ($effects as $value => $description)
+                                                    @if (\App\Domain\LaborRules\OccurrenceRules::accepts($type, $value))
+                                                        <option value="{{ $value }}">{{ $description }}</option>
+                                                    @endif
+                                                @endforeach
+                                            </select>
+                                        </label>
+                                    @endforeach
+                                </div>
+                            </details>
+                        @endforeach
+                    </fieldset>
+                    @endif
                     <details @if ($errors->hasAny(['code', 'description', 'night_start_time', 'night_end_time', 'additional_percentage', 'reduced_hour_seconds']))open @endif aria-label="Configurações avançadas" class="rounded-xl border border-slate-200 p-3">
                         <summary class="cursor-pointer font-semibold text-indigo-800">Configurações avançadas</summary>
                         <div class="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
@@ -849,6 +998,16 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
                     </ul>
                     <p class="text-xs">Confira o regime, o ente e a vigência na data do plantão. Tolerâncias por marcação e por dia dependem da escala. Entre plantões, o validador considera 11 h, 36 h no 12×36 e 72 h no 24×72.</p>
                 </section>
+                @if (config('occurrences.ui_enabled', false))
+                <section>
+                    <h3 class="font-bold">Ocorrências para simulação</h3>
+                    @forelse ($viewingProfile->configuration['occurrence_rules'] ?? [] as $type => $effect)
+                        <p>{{ ($essentialTypes + $subtypes)[$type] }} · {{ $effects[$effect] }}</p>
+                    @empty
+                        <p>Sem efeitos configurados.</p>
+                    @endforelse
+                </section>
+                @endif
                 <section>
                     <h3 class="font-bold">Trabalho noturno e compensações</h3>
                     <p>{{ $viewingProfile->getNightStartTime() }} às {{ $viewingProfile->getNightEndTime() }} · adicional {{ $viewingProfile->getAdditionalPercentage() === null ? 'não definido' : $viewingProfile->getAdditionalPercentage().'%' }}</p>

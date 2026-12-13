@@ -8,6 +8,7 @@ use App\Domain\PTRP\Services\MonthlyBatchContext;
 use App\Domain\PTRP\Services\MonthlyJourneyBatchService;
 use App\Enums\AttendanceReviewStatus;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\MonthlyAttendanceReview;
 use App\Models\User;
@@ -64,6 +65,16 @@ class ReviewMonthlyAttendanceAction
         $fingerprint = $batch->fingerprintFor($employee);
 
         return DB::transaction(function () use ($employee, $year, $month, $reviewer, $finalStatus, $trimmedReservation, $fingerprint) {
+            Company::query()->sharedLock()->first(['id']);
+
+            if (ClosedPeriod::isClosed($year, $month)) {
+                throw new \DomainException(sprintf(
+                    'A competência %02d/%04d já está fechada e congelada. Não é permitido alterar conferências.',
+                    $month,
+                    $year
+                ));
+            }
+
             $review = MonthlyAttendanceReview::lockForUpdate()
                 ->where('employee_id', $employee->id)
                 ->where('year', $year)

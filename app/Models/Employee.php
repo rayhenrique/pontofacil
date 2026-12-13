@@ -282,7 +282,7 @@ class Employee extends Model
             }
         } else {
             $assignment = $this->laborRuleProfileAssignments()
-                ->where('effective_from', '<=', $dateStr)
+                ->where('effective_from', '<=', $dateStr.' 23:59:59')
                 ->where(function ($query) use ($dateStr) {
                     $query->whereNull('effective_until')
                         ->orWhere('effective_until', '>=', $dateStr);
