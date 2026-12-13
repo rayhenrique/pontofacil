@@ -54,6 +54,10 @@ class MonthlyAttendanceReviewTest extends TestCase
 
     protected WorkSchedule $standardSchedule;
 
+    private int $employeeSequence = 0;
+
+    private int $punchSequence = 0;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -128,6 +132,7 @@ class MonthlyAttendanceReviewTest extends TestCase
 
     protected function createEmployee(string $name, Sector $sector, ?WorkSchedule $schedule = null): Employee
     {
+        $employeeNumber = ++$this->employeeSequence;
         $user = User::create([
             'name' => $name,
             'email' => Str::slug($name).'@pref.local',
@@ -139,8 +144,8 @@ class MonthlyAttendanceReviewTest extends TestCase
             'user_id' => $user->id,
             'sector_id' => $sector->id,
             'work_schedule_id' => $schedule?->id,
-            'registration_number' => 'MAT-'.rand(1000, 9999),
-            'cpf' => sprintf('%011d', rand(10000000000, 99999999999)),
+            'registration_number' => sprintf('MAT-TEST-%04d', $employeeNumber),
+            'cpf' => sprintf('%011d', 10000000000 + $employeeNumber),
             'job_title' => 'Servidor Público',
             'legal_regime' => LegalRegime::CLT,
             'daily_workload_minutes' => 480,
@@ -151,18 +156,20 @@ class MonthlyAttendanceReviewTest extends TestCase
 
     protected function registerPunch(Employee $employee, Carbon $time, string $direction): PunchEvent
     {
+        $nsr = ++$this->punchSequence;
+
         return PunchEvent::create([
-            'id' => (string) Str::ulid(),
+            'id' => sprintf('01K%023d', $nsr),
             'establishment_id' => $this->establishment->id,
             'employee_id' => $employee->id,
             'user_id' => $employee->user_id,
-            'nsr' => rand(1000, 999999),
+            'nsr' => $nsr,
             'direction' => $direction,
             'occurred_at_utc' => $time->copy()->utc(),
             'occurred_at_local' => $time,
-            'fiscal_hash' => hash('sha256', (string) rand()),
-            'audit_chain_hash' => hash('sha256', (string) rand()),
-            'payload_hash' => hash('sha256', (string) rand()),
+            'fiscal_hash' => hash('sha256', 'fiscal-'.$nsr),
+            'audit_chain_hash' => hash('sha256', 'audit-'.$nsr),
+            'payload_hash' => hash('sha256', 'payload-'.$nsr),
             'hash_type_7' => hash('sha256', $direction.'-'.$time->timestamp),
             'integrity_hash' => hash('sha256', $direction.'-'.$time->timestamp),
         ]);

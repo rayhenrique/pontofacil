@@ -329,7 +329,7 @@ class CalculateDailyJourneyAction
 
         $prevDisregardedIds = $prevTreatments
             ->where('type', TreatmentEventType::PunchDisregarded)
-            ->map(fn ($t) => $t->reference_source === 'time_entry' ? ($t->reference_time_entry_id ?? $t->reference_punch_id) : $t->reference_punch_id)
+            ->map(fn ($t): string => (string) ($t->reference_source === 'time_entry' ? ($t->reference_time_entry_id ?? $t->reference_punch_id) : $t->reference_punch_id))
             ->filter()
             ->all();
 
@@ -338,7 +338,7 @@ class CalculateDailyJourneyAction
         $prevLastPunchTime = null;
         $prevLastEntryTime = null;
         foreach ($prevPunchesRaw as $pp) {
-            if (in_array((string) $pp->id, $prevDisregardedIds, true) || in_array((int) $pp->id, $prevDisregardedIds, true)) {
+            if (in_array((string) $pp->id, $prevDisregardedIds, true)) {
                 continue;
             }
             $prevEffectiveCount++;
@@ -623,14 +623,14 @@ class CalculateDailyJourneyAction
 
             $nextDisregardedIds = $nextTreatments
                 ->where('type', TreatmentEventType::PunchDisregarded)
-                ->map(fn ($t) => $t->reference_source === 'time_entry' ? ($t->reference_time_entry_id ?? $t->reference_punch_id) : $t->reference_punch_id)
+                ->map(fn ($t): string => (string) ($t->reference_source === 'time_entry' ? ($t->reference_time_entry_id ?? $t->reference_punch_id) : $t->reference_punch_id))
                 ->filter()
                 ->all();
 
             $allNextCandidates = [];
             foreach ($nextPunches as $np) {
                 $npId = (string) $np->id;
-                if (in_array($npId, $nextDisregardedIds, true) || (ctype_digit($npId) && in_array((int) $npId, $nextDisregardedIds, true))) {
+                if (in_array($npId, $nextDisregardedIds, true)) {
                     continue;
                 }
 

@@ -26,6 +26,7 @@ use App\Models\LaborRuleProfile;
 use App\Models\PunchEvent;
 use App\Models\Sector;
 use App\Models\ShiftAssignment;
+use App\Models\TimeEntry;
 use App\Models\TreatmentEvent;
 use App\Models\User;
 use App\Models\WorkSchedule;
@@ -141,7 +142,8 @@ class Flexible12x36ShiftTest extends TestCase
     protected function createPunch(
         Employee $employee,
         string $localDateTimeString,
-        string $direction
+        string $direction,
+        ?string $id = null,
     ): PunchEvent {
         $tz = 'America/Sao_Paulo';
         $local = Carbon::parse($localDateTimeString, $tz);
@@ -151,7 +153,7 @@ class Flexible12x36ShiftTest extends TestCase
         $this->establishment->save();
 
         return PunchEvent::create([
-            'id' => (string) Str::uuid(),
+            'id' => $id ?? (string) Str::ulid(),
             'establishment_id' => $this->establishment->id,
             'employee_id' => $employee->id,
             'user_id' => $employee->user_id,
@@ -463,6 +465,49 @@ class Flexible12x36ShiftTest extends TestCase
 
         $this->assertSame(FlexibleShiftService::TURN_NIGHT, $journeyNov30->identifiedShiftTurn);
         $this->assertSame(720, $journeyNov30->workedMinutes);
+    }
+
+    public function test_night_shift_preserves_boundary_punch_ids_that_cannot_be_cast_to_int(): void
+    {
+        $entry = $this->createPunch($this->doctor, '2026-11-01 19:00:00', 'in', '01E27690000000000000000001');
+        $exit = $this->createPunch($this->doctor, '2026-11-02 07:00:00', 'out', '01234567890123456789012345');
+
+        $calculateJourney = app(CalculateDailyJourneyAction::class);
+        $secondDay = $calculateJourney->execute($this->doctor, Carbon::parse('2026-11-02', 'America/Sao_Paulo'));
+        $firstDay = $calculateJourney->execute($this->doctor, Carbon::parse('2026-11-01', 'America/Sao_Paulo'));
+
+        $this->assertSame([$entry->id, $exit->id], array_column($firstDay->effectivePunches, 'id'));
+        $this->assertSame(720, $firstDay->workedMinutes);
+        $this->assertSame([$exit->id], array_column($secondDay->effectivePunches, 'id'));
+        $this->assertTrue($secondDay->effectivePunches[0]['is_previous_day_exit']);
+        $this->assertSame(0, $secondDay->workedMinutes);
+    }
+
+    public function test_approved_disregard_of_legacy_entry_keeps_exit_on_current_day(): void
+    {
+        $entry = TimeEntry::create([
+            'user_id' => $this->doctorUser->id,
+            'timestamp' => Carbon::parse('2026-11-01 19:00:00', 'America/Sao_Paulo'),
+            'type' => 'in',
+        ]);
+        TreatmentEvent::create([
+            'employee_id' => $this->doctor->id,
+            'reference_source' => 'time_entry',
+            'reference_time_entry_id' => $entry->id,
+            'type' => TreatmentEventType::PunchDisregarded,
+            'status' => TreatmentEventStatus::Approved,
+            'effective_at' => $entry->timestamp,
+            'reason_code' => 'duplicate_punch',
+            'reason_text' => 'Marcação legada registrada em duplicidade.',
+            'requested_by' => $this->adminUser->id,
+            'approved_by' => $this->adminUser->id,
+        ]);
+        $exit = $this->createPunch($this->doctor, '2026-11-02 07:00:00', 'out');
+
+        $journey = app(CalculateDailyJourneyAction::class)->execute($this->doctor, Carbon::parse('2026-11-02', 'America/Sao_Paulo'));
+
+        $this->assertSame([$exit->id], array_column($journey->effectivePunches, 'id'));
+        $this->assertFalse($journey->effectivePunches[0]['is_previous_day_exit'] ?? false);
     }
 
     /**
