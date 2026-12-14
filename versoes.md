@@ -1,6 +1,23 @@
 # Histórico de Versões (Changelog)
 
-## v2.6.25 (Atual)
+## v2.7.0 (Atual)
+- **Gestão Municipal de Frequência, Privacidade Clínica e Estabilização Pré-Release (v2.7):**
+  - **Central Unificada de Ocorrências (protegida por feature flag `PONTOFACIL_OCCURRENCES_UI_ENABLED=false`):**
+    - Novo fluxo auditável e versionado de ocorrências administrativas e clínicas (férias, licenças, atestados e folga compensatória) com revisão, aprovação, revogação, integração ao fechamento (`occurrence_snapshot`) e prevenção de conflitos. Disponibilização em produção condicionada à homologação normativa municipal.
+  - **Privacidade Clínica e Armazenamento Privado de Anexos (LGPD):**
+    - Segregação estrita (`fail-closed`) de atestados, licenças médicas e documentos anexados em armazenamento privado (`storage/app/private`), com concessões temporárias auditadas (`clinical_access_grants`), bloqueio em servidor web (Apache/Nginx) e comando verificado de migração com `--dry-run` (`privacy:migrate-treatment-attachments`). Detalhes administrativos estritamente não clínicos permanecem acessíveis no escopo gerencial do setor.
+  - **Conferência Mensal, Escalas, Calendário Retroativo e Integridade PTRP:**
+    - Simplificação operacional da conferência mensal por setor, formulários de servidores, escalas/plantões e perfis normativos; suporte a alterações retroativas no calendário laboral e correta normalização de suspensões parciais em jornadas noturnas que atravessam a meia-noite.
+    - Eliminação de fallback implícito CLT e de escritas em leitura para plantões `12×36`/`24×72` de estatutários; proteção e invalidação de conferências para tratamentos na fronteira de virada de mês/ano; paridade entre apuração individual, lote (`MonthlyBatchContext`), espelho, relatórios e fechamento.
+  - **Banco de Horas, Compensações, Reabertura e Concorrência MySQL/InnoDB:**
+    - Validação prévia da janela compensatória antes do consumo de crédito; atribuição temporal correta em revogações retroativas sem reativação automática de créditos expirados; reconciliação limpa de `CarryOver` e snapshots versionados em reabertura/re-fechamento; hierarquia global de travas padronizada contra deadlocks em MySQL/InnoDB.
+  - **Desempenho de Relatórios Consolidados e Segurança de Dependências:**
+    - Eliminação de regressão N+1 em plantões no consolidado (`-97%` de consultas SQL) e contenção operacional calibrada (`PONTOFACIL_OPEN_REPORT_BUDGET_SECONDS=25`) orientando emissão por setor em competências abertas muito densas, preservando integralmente relatórios de competências fechadas via snapshots.
+    - Atualização controlada de dependências PHP (Laravel `13.46.0`, Livewire `4.4.12`, Symfony `8.2.1`, Guzzle `8.7.0`) e JS/build (Vite `8.4.2`, `concurrently` `10.1.0`), zerando advisories de `composer audit` e `npm audit`.
+  - **Pacote Fiscal REP-P/PTRP:**
+    - Marcações originais (`punch_events`), NSR, ARP, snapshots históricos e exportações fiscais existentes preservados integralmente, sem expansão nesta fase.
+
+## v2.6.25
 - **Otimização Estrutural de Desempenho da Conferência Mensal de Frequência (`/admin/monthly-review`):**
   - **Carregamento Sob Demanda por Setor (Sector-First):**
     - A abertura inicial de `/admin/monthly-review` agora exibe uma tela leve de seleção de setor com a contagem de servidores via SQL (`withCount('employees')`) e o card **Sem Setor** (para Administradores), sem processar jornadas nem consultar eventos de ponto de toda a empresa antecipadamente.
