@@ -251,8 +251,9 @@ class Employee extends Model
     }
 
     /**
-     * Resolve o perfil de regras jurídicas aplicável para a data especificada.
+     * Resolve o perfil de regras jurídicas aplicável para a data especificada (somente leitura).
      * Estatutários estaduais e municipais NÃO herdam automaticamente regras federais ou CLT.
+     * Diferencia ausência histórica de configuração de atribuições/perfis explicitamente vencidos.
      */
     public function getLaborRuleProfileForDate(?CarbonInterface $date = null): ?LaborRuleProfile
     {
@@ -261,25 +262,19 @@ class Employee extends Model
 
         // 1. Prioridade máxima: atribuição versionada no tempo (employee_labor_rule_profile_assignments)
         if ($this->relationLoaded('laborRuleProfileAssignments')) {
+            $hasVersionedAssignments = $this->laborRuleProfileAssignments->isNotEmpty();
             $assignment = $this->laborRuleProfileAssignments
                 ->first(function ($assignment) use ($dateStr) {
                     $effectiveFrom = $assignment->effective_from instanceof CarbonInterface
                         ? $assignment->effective_from->format('Y-m-d')
-                        : (string) $assignment->effective_from;
+                        : substr((string) $assignment->effective_from, 0, 10);
 
                     $effectiveUntil = $assignment->effective_until instanceof CarbonInterface
                         ? $assignment->effective_until->format('Y-m-d')
-                        : ($assignment->effective_until ? (string) $assignment->effective_until : null);
+                        : ($assignment->effective_until ? substr((string) $assignment->effective_until, 0, 10) : null);
 
                     return $effectiveFrom <= $dateStr && ($effectiveUntil === null || $effectiveUntil >= $dateStr);
                 });
-
-            if ($assignment && $assignment->laborRuleProfile) {
-                $profile = $assignment->laborRuleProfile;
-                if ($this->isProfileCompatible($profile, $targetDate)) {
-                    return $profile;
-                }
-            }
         } else {
             $assignment = $this->laborRuleProfileAssignments()
                 ->where('effective_from', '<=', $dateStr.' 23:59:59')
@@ -288,41 +283,66 @@ class Employee extends Model
                         ->orWhere('effective_until', '>=', $dateStr);
                 })
                 ->first();
+            $hasVersionedAssignments = $assignment !== null || $this->laborRuleProfileAssignments()->exists();
+        }
 
+        if ($hasVersionedAssignments) {
             if ($assignment && $assignment->laborRuleProfile) {
                 $profile = $assignment->laborRuleProfile;
                 if ($this->isProfileCompatible($profile, $targetDate)) {
                     return $profile;
                 }
             }
+
+            // Vínculo com histórico versionado explícito não cai em fallback legado ou padrão quando vencido/lacuna.
+            return null;
         }
 
-        // 2. Se houver perfil atribuído diretamente ao colaborador (campo legado/sincronizado):
+        // 2. Vínculo legado direto (sem histórico em employee_labor_rule_profile_assignments):
         if ($this->labor_rule_profile_id) {
             $assigned = $this->laborRuleProfile;
-            if ($assigned && $this->isProfileCompatible($assigned, $targetDate)) {
-                return $assigned;
-            }
+
+            return ($assigned && $this->isProfileCompatible($assigned, $targetDate))
+                ? $assigned
+                : null;
         }
 
-        // 3. Regime CLT: fallback para o perfil padrão oficial da CLT urbana
+        // 3. Ausência histórica de configuração — Regime CLT (somente leitura, sem gravar no banco)
         if ($this->legal_regime === LegalRegime::CLT) {
             $profile = LaborRuleProfile::where('legal_regime', LegalRegime::CLT->value)
                 ->approved()
                 ->activeAt($targetDate)
                 ->first();
 
-            return $profile && ! $profile->isModalityAllowed('24x72')
-                ? $profile
-                : LaborRuleProfile::createStandardCltProfile();
+            if ($profile && ! $profile->isModalityAllowed('24x72')) {
+                return $profile;
+            }
+
+            $storedStandard = LaborRuleProfile::where('code', 'clt_urban_standard')->first();
+            if ($storedStandard !== null) {
+                return $this->isProfileCompatible($storedStandard, $targetDate) ? $storedStandard : null;
+            }
+
+            return LaborRuleProfile::makeStandardCltProfile();
         }
 
-        // 4. Servidor Federal: fallback para o perfil padrão da Lei 8.112/1990
+        // 4. Ausência histórica de configuração — Servidor Federal (somente leitura, sem gravar no banco)
         if ($this->legal_regime === LegalRegime::FederalStatutory) {
-            return LaborRuleProfile::where('legal_regime', LegalRegime::FederalStatutory->value)
+            $profile = LaborRuleProfile::where('legal_regime', LegalRegime::FederalStatutory->value)
                 ->approved()
                 ->activeAt($targetDate)
-                ->first() ?? LaborRuleProfile::createFederalStatutoryProfile();
+                ->first();
+
+            if ($profile !== null) {
+                return $profile;
+            }
+
+            $storedFederal = LaborRuleProfile::where('code', 'federal_statutory_8112')->first();
+            if ($storedFederal !== null) {
+                return $this->isProfileCompatible($storedFederal, $targetDate) ? $storedFederal : null;
+            }
+
+            return LaborRuleProfile::makeFederalStatutoryProfile();
         }
 
         // 5. Estatutários estaduais, municipais ou outros regimes:
@@ -389,6 +409,7 @@ class Employee extends Model
         $dateStr = $targetDate->format('Y-m-d');
 
         if ($this->relationLoaded('workScheduleAssignments')) {
+            $hasVersionedSchedules = $this->workScheduleAssignments->isNotEmpty();
             $assignment = $this->workScheduleAssignments
                 ->first(function ($assignment) use ($dateStr) {
                     $effectiveFrom = $assignment->effective_from instanceof CarbonInterface
@@ -404,6 +425,10 @@ class Employee extends Model
 
             if ($assignment) {
                 return $assignment->workSchedule;
+            }
+
+            if ($hasVersionedSchedules) {
+                return null;
             }
         } else {
             $assignment = $this->workScheduleAssignments()
@@ -421,9 +446,13 @@ class Employee extends Model
             if ($assignment) {
                 return $assignment->workSchedule;
             }
+
+            if ($this->workScheduleAssignments()->exists()) {
+                return null;
+            }
         }
 
-        // Fallback transparente para o vínculo legado de escala
+        // Fallback transparente exclusivo para vínculo legado sem histórico versionado de escalas
         return $this->workSchedule;
     }
 

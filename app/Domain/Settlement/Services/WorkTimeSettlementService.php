@@ -16,7 +16,6 @@ use App\Domain\Settlement\Enums\SettlementPolicyApprovalStatus;
 use App\Domain\Settlement\Enums\WorkTimeSettlementStatus;
 use App\Enums\LegalRegime;
 use App\Models\ClosedPeriod;
-use App\Models\ClosedPeriodEmployeeSnapshot;
 use App\Models\Company;
 use App\Models\Employee;
 use App\Models\LaborRuleProfile;
@@ -664,7 +663,7 @@ class WorkTimeSettlementService
         $sourceDesc = '';
 
         if ($isClosed) {
-            $snapshot = ClosedPeriodEmployeeSnapshot::where('closed_period_id', $closedPeriod->id)
+            $snapshot = $closedPeriod->currentSnapshots()
                 ->where('employee_id', $employee->id)
                 ->first();
 
@@ -722,7 +721,7 @@ class WorkTimeSettlementService
 
         $snapshot = null;
         if ($isClosed) {
-            $snapshot = ClosedPeriodEmployeeSnapshot::where('closed_period_id', $closedPeriod->id)
+            $snapshot = $closedPeriod->currentSnapshots()
                 ->where('employee_id', $employee->id)
                 ->first();
         }

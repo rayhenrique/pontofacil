@@ -174,7 +174,50 @@ class FlexibleShiftService
         CarbonInterface $date,
         ?WorkSchedule $schedule = null
     ): void {
-        $ws = $schedule ?? $shift->workSchedule;
+        $attributes = $this->buildTurnAttributes($shift, $turn, $date, $schedule);
+        if ($attributes === []) {
+            return;
+        }
+
+        $shift->update($attributes);
+    }
+
+    /**
+     * Projeta o turno reconhecido em memória sobre uma cópia do plantão,
+     * sem persistir alterações no banco (uso em leitura/lote).
+     */
+    public function applyTurnInMemory(
+        ShiftAssignment $shift,
+        string $turn,
+        CarbonInterface $date,
+        ?WorkSchedule $schedule = null
+    ): ShiftAssignment {
+        $attributes = $this->buildTurnAttributes($shift, $turn, $date, $schedule);
+        if ($attributes === []) {
+            return $shift;
+        }
+
+        $projected = clone $shift;
+        $projected->forceFill($attributes);
+
+        $resolvedSchedule = $schedule ?? ($shift->relationLoaded('workSchedule') ? $shift->workSchedule : null);
+        if ($resolvedSchedule !== null) {
+            $projected->setRelation('workSchedule', $resolvedSchedule);
+        }
+
+        return $projected;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function buildTurnAttributes(
+        ShiftAssignment $shift,
+        string $turn,
+        CarbonInterface $date,
+        ?WorkSchedule $schedule = null
+    ): array {
+        $ws = $schedule ?? ($shift->relationLoaded('workSchedule') ? $shift->workSchedule : $shift->workSchedule()->first());
         $tz = $shift->timezone ?? $ws?->timezone ?? 'America/Sao_Paulo';
 
         $dayStartStr = $ws?->cycle_data['day_start_time'] ?? '07:00';
@@ -192,7 +235,7 @@ class FlexibleShiftService
             $startLocal = $localDate->copy()->setTime((int) $sH, (int) $sM, 0);
             $endLocal = $localDate->copy()->setTime((int) $eH, (int) $eM, 0);
 
-            $shift->update([
+            return [
                 'recognized_turn' => self::TURN_DAY,
                 'is_night_shift' => false,
                 'crosses_midnight' => false,
@@ -203,15 +246,17 @@ class FlexibleShiftService
                 'break_minutes' => $breakMin,
                 'expected_work_minutes' => 720 - $breakMin,
                 'notes' => 'Plantão Flexível 12×36 — Turno Diurno reconhecido automaticamente pelas marcações.',
-            ]);
-        } elseif ($turn === self::TURN_NIGHT) {
+            ];
+        }
+
+        if ($turn === self::TURN_NIGHT) {
             [$sH, $sM] = explode(':', $nightStartStr);
             [$eH, $eM] = explode(':', $nightEndStr);
 
             $startLocal = $localDate->copy()->setTime((int) $sH, (int) $sM, 0);
             $endLocal = $localDate->copy()->addDay()->setTime((int) $eH, (int) $eM, 0);
 
-            $shift->update([
+            return [
                 'recognized_turn' => self::TURN_NIGHT,
                 'is_night_shift' => true,
                 'crosses_midnight' => true,
@@ -222,13 +267,17 @@ class FlexibleShiftService
                 'break_minutes' => $breakMin,
                 'expected_work_minutes' => 720 - $breakMin,
                 'notes' => 'Plantão Flexível 12×36 — Turno Noturno reconhecido automaticamente pelas marcações.',
-            ]);
-        } elseif ($turn === self::TURN_PENDING) {
-            $shift->update([
+            ];
+        }
+
+        if ($turn === self::TURN_PENDING) {
+            return [
                 'recognized_turn' => self::TURN_PENDING,
                 'notes' => 'Plantão Flexível 12×36 — Turno pendente de classificação para conferência administrativa.',
-            ]);
+            ];
         }
+
+        return [];
     }
 
     protected function parsePunchLocalTime(array $punch, string $timezone): Carbon

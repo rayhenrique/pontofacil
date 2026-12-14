@@ -88,7 +88,7 @@ class OccurrenceConcurrencyTest extends TestCase
         try {
             // 1. Trava exclusiva do fechamento (Company::lockForUpdate) bloqueia ocorrência (Company::sharedLock)
             $main->beginTransaction();
-            Company::query()->lockForUpdate()->firstOrFail(['id']);
+            Company::query()->orderBy('id')->lockForUpdate()->firstOrFail();
             $this->expectBlocked(fn () => $service->request(...$requestA));
             $main->rollBack();
 
@@ -105,7 +105,7 @@ class OccurrenceConcurrencyTest extends TestCase
             $main->beginTransaction();
             $firstA = $service->request(...$requestA);
             $this->expectBlocked(fn () => $service->request(...$requestA));
-            $this->expectBlocked(fn () => DB::transaction(fn () => Company::query()->lockForUpdate()->firstOrFail(['id'])));
+            $this->expectBlocked(fn () => DB::transaction(fn () => Company::query()->orderBy('id')->lockForUpdate()->firstOrFail()));
 
             DB::setDefaultConnection('occurrence_contender');
             $firstB = $service->request(...$requestB);
@@ -212,7 +212,7 @@ class OccurrenceConcurrencyTest extends TestCase
         try {
             // 1. Fechamento (Company X-lock) serializa AssignWorkScheduleAction e GenerateCyclicShiftsAction
             $main->beginTransaction();
-            Company::query()->lockForUpdate()->firstOrFail(['id']);
+            Company::query()->orderBy('id')->lockForUpdate()->firstOrFail();
             $this->expectBlocked(fn () => app(AssignWorkScheduleAction::class)->execute(Employee::findOrFail($empA->id), WorkSchedule::findOrFail($schedule->id), '2026-10-01', null, 'Concorrência', User::findOrFail($admin->id)));
             $this->expectBlocked(fn () => app(GenerateCyclicShiftsAction::class)->execute(Employee::findOrFail($empA->id), WorkSchedule::findOrFail($shiftSchedule->id), '2026-10-01', '2026-10-01', '2026-10-05', 'America/Fortaleza', User::findOrFail($admin->id)));
             $main->rollBack();
@@ -358,7 +358,7 @@ class OccurrenceConcurrencyTest extends TestCase
                 'reason' => 'Disputa pelo mesmo crédito',
             ]));
             $this->expectBlocked(fn () => $settlementManager->confirmExecution(WorkTimeSettlement::findOrFail($settlement->id), User::findOrFail($adminB->id), '2026-10-05', 'EXEC-DIRETA', dischargeFromTimeBank: true));
-            $this->expectBlocked(fn () => DB::transaction(fn () => Company::query()->lockForUpdate()->firstOrFail(['id'])));
+            $this->expectBlocked(fn () => DB::transaction(fn () => Company::query()->orderBy('id')->lockForUpdate()->firstOrFail()));
             $main->commit();
 
             // 2. Após commit da aprovação 1, segunda conexão não consegue aprovar uso duplicado do crédito

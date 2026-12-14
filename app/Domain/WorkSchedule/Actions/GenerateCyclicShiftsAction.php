@@ -119,7 +119,7 @@ class GenerateCyclicShiftsAction
             $includeOffDays,
             $calendarService
         ) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
             $originalSector = $employee->sector_id;
             $employee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
             $closedPeriod = ClosedPeriod::where('status', 'closed')

@@ -9,8 +9,11 @@ use App\Domain\Settlement\Enums\SettlementDischargeType;
 use App\Domain\Settlement\Enums\SettlementOriginType;
 use App\Domain\Settlement\Enums\WorkTimeSettlementStatus;
 use App\Domain\Settlement\Enums\WorkTimeSettlementType;
+use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use App\Models\TimeBankAccount;
+use App\Models\TimeBankTransaction;
 use App\Models\User;
 use App\Models\WorkTimeSettlement;
 use App\Models\WorkTimeSettlementDischarge;
@@ -24,13 +27,33 @@ use Illuminate\Support\Facades\Log;
 class WorkTimeSettlementManager
 {
     /**
+     * Adquire travas na ordem canônica global para operações de destinação:
+     * Company (S) -> Employee (X) -> TimeBankAccount (X, opcional) -> WorkTimeSettlement (X).
+     */
+    private function lockSettlementContext(int $employeeId, bool $lockTimeBank = false): Employee
+    {
+        Company::query()->orderBy('id')->sharedLock()->first();
+        $employee = Employee::where('id', $employeeId)->lockForUpdate()->firstOrFail();
+
+        if ($lockTimeBank) {
+            TimeBankAccount::getOrCreateForEmployee($employee);
+            TimeBankAccount::where('employee_id', $employee->id)->lockForUpdate()->first();
+        }
+
+        return $employee;
+    }
+
+    /**
      * Cria uma nova operação de destinação/liquidação com controle estrito de concorrência,
      * idempotência e resolução autoritativa de saldos no servidor.
      */
     public function createSettlement(array $data, User $actor): WorkTimeSettlement
     {
         return DB::transaction(function () use ($data, $actor) {
-            // 1. Idempotência com validação de payload idêntico
+            $employeeId = (int) $data['employee_id'];
+            $employee = $this->lockSettlementContext($employeeId, lockTimeBank: true);
+
+            // 1. Idempotência com validação de payload idêntico (após travas na ordem canônica)
             if (! empty($data['idempotency_key'])) {
                 $existing = WorkTimeSettlement::where('idempotency_key', $data['idempotency_key'])
                     ->lockForUpdate()
@@ -61,9 +84,6 @@ class WorkTimeSettlementManager
             if ($minutes === 0) {
                 throw new DomainException('A quantidade de minutos da destinação não pode ser zero.');
             }
-
-            $employeeId = (int) $data['employee_id'];
-            $employee = Employee::where('id', $employeeId)->lockForUpdate()->firstOrFail();
 
             $initialStatus = isset($data['status'])
                 ? ($data['status'] instanceof WorkTimeSettlementStatus ? $data['status'] : WorkTimeSettlementStatus::from($data['status']))
@@ -98,11 +118,7 @@ class WorkTimeSettlementManager
                 ));
             }
 
-            // 4. Bloqueio em TimeBankAccount para evitar concorrência em saldos do mesmo colaborador
-            TimeBankAccount::getOrCreateForEmployee($employee);
-            TimeBankAccount::where('employee_id', $employee->id)->lockForUpdate()->first();
-
-            // 5. Resolução autoritativa da origem dos minutos (não confia no chamador)
+            // 4. Resolução autoritativa da origem dos minutos (não confia no chamador)
             $originIdentifier = $data['origin_identifier'] ?? null;
             $settlementService = app(WorkTimeSettlementService::class);
             $availableOrigin = $settlementService->resolveAuthoritativeAvailableMinutes(
@@ -189,8 +205,9 @@ class WorkTimeSettlementManager
     public function approveSettlement(WorkTimeSettlement $settlement, User $actor, ?string $notes = null): WorkTimeSettlement
     {
         return DB::transaction(function () use ($settlement, $actor, $notes) {
+            $employee = $this->lockSettlementContext((int) $settlement->employee_id);
             $settlement = WorkTimeSettlement::where('id', $settlement->id)->lockForUpdate()->firstOrFail();
-            $this->authorizeOperation($actor, $settlement->employee, 'approve', $settlement);
+            $this->authorizeOperation($actor, $employee, 'approve', $settlement);
 
             if (! $settlement->status->canTransitionTo(WorkTimeSettlementStatus::Approved)) {
                 throw new DomainException(sprintf(
@@ -230,8 +247,9 @@ class WorkTimeSettlementManager
     public function markAwaitingExecution(WorkTimeSettlement $settlement, User $actor, ?string $documentRef = null, ?string $notes = null): WorkTimeSettlement
     {
         return DB::transaction(function () use ($settlement, $actor, $documentRef, $notes) {
+            $employee = $this->lockSettlementContext((int) $settlement->employee_id);
             $settlement = WorkTimeSettlement::where('id', $settlement->id)->lockForUpdate()->firstOrFail();
-            $this->authorizeOperation($actor, $settlement->employee, 'mark_awaiting', $settlement);
+            $this->authorizeOperation($actor, $employee, 'mark_awaiting', $settlement);
 
             if (! $settlement->status->canTransitionTo(WorkTimeSettlementStatus::AwaitingExecution)) {
                 throw new DomainException(sprintf(
@@ -272,8 +290,9 @@ class WorkTimeSettlementManager
         bool $dischargeFromTimeBank = false,
     ): WorkTimeSettlement {
         return DB::transaction(function () use ($settlement, $actor, $executionDate, $documentReference, $notes, $dischargeFromTimeBank) {
+            $employee = $this->lockSettlementContext((int) $settlement->employee_id, lockTimeBank: $dischargeFromTimeBank);
             $settlement = WorkTimeSettlement::where('id', $settlement->id)->lockForUpdate()->firstOrFail();
-            $this->authorizeOperation($actor, $settlement->employee, 'execute', $settlement);
+            $this->authorizeOperation($actor, $employee, 'execute', $settlement);
 
             if ($settlement->status === WorkTimeSettlementStatus::Executed) {
                 throw new DomainException('Esta destinação já foi efetivada e possui quitação documentada.');
@@ -304,11 +323,8 @@ class WorkTimeSettlementManager
                 ? $executionDate
                 : Carbon::parse($executionDate);
 
-            // Se a destinação der baixa em horas do banco de horas:
+            // Se a destinação der baixa em horas do banco de horas (TimeBankAccount já travada na ordem canônica):
             if ($dischargeFromTimeBank) {
-                $account = TimeBankAccount::getOrCreateForEmployee($settlement->employee);
-                TimeBankAccount::where('id', $account->id)->lockForUpdate()->first();
-
                 $invertMinutes = -$settlement->minutes; // Inverte o sinal para baixar o saldo contábil
                 app(RecordTimeBankTransactionAction::class)->execute(
                     employee: $settlement->employee_id,
@@ -383,6 +399,8 @@ class WorkTimeSettlementManager
     /**
      * Estorna auditavelmente uma destinação previamente efetivada.
      * Não apaga o registro original; marca como Reversed e cria uma operação compensatória inversa.
+     *
+     * @param  array<string, mixed>  $extraMetadata
      */
     public function reverseSettlement(
         WorkTimeSettlement $settlement,
@@ -390,10 +408,13 @@ class WorkTimeSettlementManager
         string $justification,
         ?string $documentReference = null,
         bool $reverseTimeBank = false,
+        ?CarbonInterface $timeBankReferenceDate = null,
+        array $extraMetadata = [],
     ): WorkTimeSettlement {
-        return DB::transaction(function () use ($settlement, $actor, $justification, $documentReference, $reverseTimeBank) {
+        return DB::transaction(function () use ($settlement, $actor, $justification, $documentReference, $reverseTimeBank, $timeBankReferenceDate, $extraMetadata) {
+            $employee = $this->lockSettlementContext((int) $settlement->employee_id, lockTimeBank: $reverseTimeBank);
             $settlement = WorkTimeSettlement::where('id', $settlement->id)->lockForUpdate()->firstOrFail();
-            $this->authorizeOperation($actor, $settlement->employee, 'reverse', $settlement);
+            $this->authorizeOperation($actor, $employee, 'reverse', $settlement);
 
             if ($settlement->status === WorkTimeSettlementStatus::Reversed) {
                 throw new DomainException('Esta destinação já foi estornada anteriormente.');
@@ -411,13 +432,16 @@ class WorkTimeSettlementManager
                 throw new DomainException('O estorno exige obrigatoriamente uma justificativa fundamentada.');
             }
 
+            $today = Carbon::today();
+            $recordedAtIso = now()->toIso8601String();
+
             // 1. Marcar registro original como Reversed
             $history = $settlement->metadata['history'] ?? [];
             $history[] = [
                 'status' => WorkTimeSettlementStatus::Reversed->value,
                 'actor_id' => $actor->id,
                 'actor_name' => $actor->name,
-                'timestamp' => now()->toIso8601String(),
+                'timestamp' => $recordedAtIso,
                 'notes' => "Operação estornada: {$justificationTrim}",
             ];
 
@@ -426,17 +450,42 @@ class WorkTimeSettlementManager
                 'metadata' => array_merge($settlement->metadata ?? [], ['history' => $history]),
             ]);
 
-            // 2. Se afetou o TimeBank, estorna a movimentação
+            // 2. Se afetou o TimeBank, estorna a movimentação preservando a competência aberta de referência
+            //    (nunca retroage transação para dentro de competência já fechada).
+            $effectiveRefDate = null;
+            $originalTx = null;
+            $attributedToOriginalPeriod = null;
+
             if ($reverseTimeBank) {
-                $account = TimeBankAccount::getOrCreateForEmployee($settlement->employee);
-                TimeBankAccount::where('id', $account->id)->lockForUpdate()->first();
+                $account = TimeBankAccount::getOrCreateForEmployee($employee);
+
+                $originalTx = TimeBankTransaction::where('time_bank_account_id', $account->id)
+                    ->where('source_type', WorkTimeSettlement::class)
+                    ->where('source_id', (string) $settlement->id)
+                    ->where('minutes', $settlement->minutes > 0 ? '<' : '>', 0)
+                    ->orderBy('id', 'desc')
+                    ->first();
+
+                $candidateRefDate = $timeBankReferenceDate !== null
+                    ? Carbon::parse($timeBankReferenceDate->format('Y-m-d'))
+                    : ($originalTx?->reference_date?->copy()
+                        ?? ($settlement->execution_date ? Carbon::parse($settlement->execution_date) : $today->copy()));
+
+                $isTargetPeriodClosed = ClosedPeriod::isClosed($candidateRefDate->year, $candidateRefDate->month);
+                $effectiveRefDate = $isTargetPeriodClosed ? $today->copy() : $candidateRefDate;
+                $attributedToOriginalPeriod = ! $isTargetPeriodClosed;
 
                 app(RecordTimeBankTransactionAction::class)->execute(
                     employee: $settlement->employee_id,
                     type: $settlement->minutes > 0 ? TimeBankTransactionType::ManualCredit : TimeBankTransactionType::CompensationDebit,
                     minutes: $settlement->minutes, // Devolve os minutos originais
-                    referenceDate: Carbon::today(),
-                    description: sprintf('Estorno contábil de quitação ref %s', $settlement->id),
+                    referenceDate: $effectiveRefDate,
+                    description: sprintf(
+                        'Estorno contábil de quitação ref %s (competência %s, registrado em %s)',
+                        $settlement->id,
+                        $settlement->reference_period,
+                        $today->toDateString()
+                    ),
                     reason: $justificationTrim,
                     createdBy: $actor,
                     sourceType: WorkTimeSettlement::class,
@@ -457,8 +506,8 @@ class WorkTimeSettlementManager
                 'status' => WorkTimeSettlementStatus::Executed,
                 'origin_type' => $settlement->origin_type,
                 'origin_identifier' => $settlement->origin_identifier,
-                'operation_date' => Carbon::today()->toDateString(),
-                'execution_date' => Carbon::today()->toDateString(),
+                'operation_date' => $today->toDateString(),
+                'execution_date' => $today->toDateString(),
                 'document_reference' => $documentReference ?? ('ESTORNO-'.$settlement->id),
                 'justification' => "Lançamento compensatório de estorno do settlement {$settlement->id}: {$justificationTrim}",
                 'reversal_of_id' => $settlement->id,
@@ -467,18 +516,23 @@ class WorkTimeSettlementManager
                 'approved_at' => now(),
                 'executed_by' => $actor->id,
                 'executed_at' => now(),
-                'metadata' => [
+                'metadata' => array_merge([
                     'reversal_target_id' => $settlement->id,
+                    'recorded_at' => $recordedAtIso,
+                    'recorded_date' => $today->toDateString(),
+                    'accounting_reference_date' => $effectiveRefDate?->toDateString(),
+                    'original_transaction_id' => $originalTx?->id,
+                    'reversed_in_open_competence' => $attributedToOriginalPeriod,
                     'history' => [
                         [
                             'status' => WorkTimeSettlementStatus::Executed->value,
                             'actor_id' => $actor->id,
                             'actor_name' => $actor->name,
-                            'timestamp' => now()->toIso8601String(),
+                            'timestamp' => $recordedAtIso,
                             'notes' => 'Lançamento compensatório gerado por estorno auditável',
                         ],
                     ],
-                ],
+                ], $extraMetadata),
             ]);
 
             Log::info('work_time_settlement.reversed', [
@@ -486,6 +540,8 @@ class WorkTimeSettlementManager
                 'reversal_id' => $reversalSettlement->id,
                 'actor' => $actor->id,
                 'reason' => $justificationTrim,
+                'recorded_date' => $today->toDateString(),
+                'accounting_reference_date' => $effectiveRefDate?->toDateString(),
             ]);
 
             return $reversalSettlement;
@@ -498,8 +554,9 @@ class WorkTimeSettlementManager
     public function cancelSettlement(WorkTimeSettlement $settlement, User $actor, string $reason): WorkTimeSettlement
     {
         return DB::transaction(function () use ($settlement, $actor, $reason) {
+            $employee = $this->lockSettlementContext((int) $settlement->employee_id);
             $settlement = WorkTimeSettlement::where('id', $settlement->id)->lockForUpdate()->firstOrFail();
-            $this->authorizeOperation($actor, $settlement->employee, 'cancel', $settlement);
+            $this->authorizeOperation($actor, $employee, 'cancel', $settlement);
 
             if ($settlement->status === WorkTimeSettlementStatus::Cancelled) {
                 throw new DomainException('Esta destinação já foi cancelada anteriormente.');
@@ -627,6 +684,7 @@ class WorkTimeSettlementManager
         return (int) WorkTimeSettlement::where('employee_id', $employee->id)
             ->where('reference_period', $referencePeriod)
             ->where('status', WorkTimeSettlementStatus::Executed)
+            ->whereNull('reversal_of_id')
             ->sum('minutes');
     }
 }

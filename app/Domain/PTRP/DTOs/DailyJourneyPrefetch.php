@@ -65,6 +65,7 @@ class DailyJourneyPrefetch
         public ?array $occurrences = null,
         public ?array $nextDayOccurrences = null,
         public ?\Closure $priorShiftResolver = null,
+        public ?LaborRuleProfile $prevDayRuleProfile = null,
     ) {
         $this->legacyEntries = $legacyEntries ?? collect();
         $this->prevDayPunches = $prevDayPunches ?? collect();

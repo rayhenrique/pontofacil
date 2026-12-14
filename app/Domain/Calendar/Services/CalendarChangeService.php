@@ -111,7 +111,7 @@ class CalendarChangeService
 
         return DB::transaction(function () use ($events, $id, $version, $import, $token, $actor) {
             // Mesmo ponto de sincronização do fechamento, inclusive antes da primeira competência.
-            Company::query()->lockForUpdate()->firstOrFail(['id']);
+            Company::query()->orderBy('id')->lockForUpdate()->firstOrFail();
             [$impact, $changes] = $this->plan($events, $id, $version, $import, true);
             if ($impact['conflicts'] !== []) {
                 throw ValidationException::withMessages([

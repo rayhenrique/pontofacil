@@ -77,7 +77,7 @@ class ApplyPointAdjustmentAction
                 $idempotencyKey
             ) {
                 // Serialização de concorrência respeitando a hierarquia Company (S) -> Employee (X)
-                Company::query()->sharedLock()->first(['id']);
+                Company::query()->orderBy('id')->sharedLock()->first();
                 Employee::where('id', $employee->id)->lockForUpdate()->first();
 
                 // 1. Validação de Permissão e Segregação de Funções

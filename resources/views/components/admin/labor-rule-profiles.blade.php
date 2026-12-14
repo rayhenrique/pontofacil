@@ -8,6 +8,7 @@ use App\Enums\UserRole;
 use App\Models\LaborRuleProfile;
 use App\Enums\WorkScheduleModality;
 use App\Models\ClosedPeriod;
+use App\Models\Company;
 use App\Models\Employee;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
@@ -250,11 +251,37 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
         }
 
         DB::transaction(function () {
-            $profile = LaborRuleProfile::lockForUpdate()->findOrFail($this->selectedProfileId);
+            // Hierarquia global de travas: Company (X) -> ClosedPeriod (year/month ASC) -> LaborRuleProfile (id ASC)
+            Company::query()->orderBy('id')->lockForUpdate()->first();
+
+            $preview = LaborRuleProfile::select(['id', 'parent_profile_id', 'effective_from', 'effective_until'])
+                ->findOrFail($this->selectedProfileId);
+
+            $lockIds = array_values(array_unique(array_filter([$preview->id, $preview->parent_profile_id])));
+            sort($lockIds);
+
+            $closed = ClosedPeriod::where('status', 'closed')
+                ->whereRaw('year * 100 + month >= ?', [(int) $preview->effective_from->format('Ym')])
+                ->when($preview->effective_until && ! $preview->parent_profile_id, fn ($query) =>
+                    $query->whereRaw('year * 100 + month <= ?', [(int) $preview->effective_until->format('Ym')]))
+                ->orderBy('year')
+                ->orderBy('month')
+                ->lockForUpdate()
+                ->first();
+
+            $lockedProfiles = LaborRuleProfile::whereIn('id', $lockIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $profile = $lockedProfiles->get($this->selectedProfileId) ?? LaborRuleProfile::lockForUpdate()->findOrFail($this->selectedProfileId);
             $this->ensureDraft($profile);
             $from = $profile->effective_from;
             $until = $profile->effective_until;
-            $parent = $profile->parent_profile_id ? $profile->parentProfile()->lockForUpdate()->firstOrFail() : null;
+            $parent = $profile->parent_profile_id
+                ? ($lockedProfiles->get($profile->parent_profile_id) ?? $profile->parentProfile()->lockForUpdate()->firstOrFail())
+                : null;
 
             if ($parent && (! $parent->isApproved() || $from->lt(today()) || $from->lte($parent->effective_from)
                 || ($parent->effective_until && $from->lte($parent->effective_until)))) {
@@ -263,17 +290,22 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
                 ]);
             }
 
-            $closed = ClosedPeriod::where('status', 'closed')
-                ->whereRaw('year * 100 + month >= ?', [(int) $from->format('Ym')])
-                ->when($until && (! $parent || $parent->effective_until), fn ($query) =>
-                    $query->whereRaw('year * 100 + month <= ?', [(int) $until->format('Ym')]))
-                ->lockForUpdate()->first();
+            if (! $closed) {
+                $closed = ClosedPeriod::where('status', 'closed')
+                    ->whereRaw('year * 100 + month >= ?', [(int) $from->format('Ym')])
+                    ->when($until && (! $parent || $parent->effective_until), fn ($query) =>
+                        $query->whereRaw('year * 100 + month <= ?', [(int) $until->format('Ym')]))
+                    ->orderBy('year')
+                    ->orderBy('month')
+                    ->sharedLock()
+                    ->first();
+            }
 
             if ($closed) {
                 throw ValidationException::withMessages(['approval' => 'A alteração alcança uma competência fechada. Revise a vigência.']);
             }
 
-            if ($parent && $parent->childVersions()->approved()->lockForUpdate()->first(['id'])) {
+            if ($parent && $parent->childVersions()->approved()->orderBy('id')->lockForUpdate()->first(['id'])) {
                 throw ValidationException::withMessages(['approval' => 'Já existe uma revisão aprovada. Crie a próxima versão a partir dela.']);
             }
 
@@ -316,6 +348,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
         }
 
         $profile = DB::transaction(function () {
+            Company::query()->orderBy('id')->lockForUpdate()->first();
             $profile = LaborRuleProfile::approved()->lockForUpdate()->findOrFail($this->selectedProfileId);
             $profile->revoke(Auth::user(), $this->revocation_reason);
 
@@ -387,6 +420,7 @@ new #[Layout('layouts.app')] #[Title('Perfis Normativos - RH')] class extends Co
 
         try {
             DB::transaction(function () use ($config, $user, $occurrencesEnabled) {
+                Company::query()->orderBy('id')->sharedLock()->first();
                 if ($this->isCreatingVersion && $this->parentProfileId) {
                     $parent = LaborRuleProfile::approved()->lockForUpdate()->findOrFail($this->parentProfileId);
                     $config = $this->mergeConfig($parent, $config);

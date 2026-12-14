@@ -26,6 +26,11 @@ class MonthlyAttendanceReportController extends Controller
 
         ['year' => $year, 'month' => $month, 'filters' => $filters] = $this->validatedReportInput($request);
 
+        $scopeGuard = $this->reportService->assessOpenConsolidationScope($year, $month, $user, $filters);
+        if ($scopeGuard['blocked']) {
+            abort(422, (string) $scopeGuard['message']);
+        }
+
         $reportData = $this->reportService->getReportData($year, $month, $user, $filters);
 
         // Registrar emissão no log
@@ -59,6 +64,11 @@ class MonthlyAttendanceReportController extends Controller
         }
 
         ['year' => $year, 'month' => $month, 'filters' => $filters] = $this->validatedReportInput($request);
+
+        $scopeGuard = $this->reportService->assessOpenConsolidationScope($year, $month, $user, $filters);
+        if ($scopeGuard['blocked']) {
+            abort(422, (string) $scopeGuard['message']);
+        }
 
         $reportData = $this->reportService->getReportData($year, $month, $user, $filters);
 

@@ -428,36 +428,105 @@ class LaborRuleProfile extends Model
     }
 
     /**
+     * Atributos oficiais do perfil CLT Urbana Geral (sem persistir no banco).
+     *
+     * @param  array<string, mixed>  $attributes
+     * @return array<string, mixed>
+     */
+    public static function standardCltAttributes(array $attributes = []): array
+    {
+        return array_merge([
+            'code' => self::STANDARD_CLT_CODE,
+            'name' => 'CLT Urbana Geral (Arts. 59-A e 73)',
+            'legal_regime' => LegalRegime::CLT,
+            'jurisdiction' => 'federal',
+            'legal_reference' => 'CLT, artigos 59-A e 73; Súmula 60 TST; CF/88, art. 7º, IX',
+            'effective_from' => '1943-05-01',
+            'approval_status' => LaborRuleApprovalStatus::Approved,
+            'version' => 1,
+            'description' => 'Perfil geral CLT urbana: adicional noturno de 20%, hora de 52m30s, janela das 22h às 05h, prorrogação Súmula 60 TST e compensação da prorrogação em 12x36 (Art. 59-A).',
+            'configuration' => [
+                'night_start_time' => '22:00',
+                'night_end_time' => '05:00',
+                'additional_percentage' => 20.0,
+                'reduced_hour_seconds' => 3150,
+                'apply_reduced_hour' => true,
+                'apply_extension' => true,
+                'scale_12x36_compensates_extension' => true,
+                'scale_12x36_compensates_holidays' => true,
+                'holiday_treatment' => 'scale_offset',
+                'deduct_break_from_night' => true,
+                'allowed_modalities' => ['standard', '12x36', '6x1'],
+            ],
+        ], $attributes);
+    }
+
+    /**
+     * Instancia em memória o perfil padrão CLT Urbana Geral sem gravar no banco.
+     *
+     * @param  array<string, mixed>  $attributes
+     */
+    public static function makeStandardCltProfile(array $attributes = []): self
+    {
+        return new self(self::standardCltAttributes($attributes));
+    }
+
+    /**
      * Cria ou retorna perfil oficial para CLT Urbana Geral (CLT Art. 59-A e 73).
      */
     public static function createStandardCltProfile(array $attributes = []): self
     {
+        $defaults = self::standardCltAttributes($attributes);
+        unset($defaults['code']);
+
         return self::firstOrCreate(
             ['code' => self::STANDARD_CLT_CODE],
-            array_merge([
-                'name' => 'CLT Urbana Geral (Arts. 59-A e 73)',
-                'legal_regime' => LegalRegime::CLT,
-                'jurisdiction' => 'federal',
-                'legal_reference' => 'CLT, artigos 59-A e 73; Súmula 60 TST; CF/88, art. 7º, IX',
-                'effective_from' => '1943-05-01',
-                'approval_status' => LaborRuleApprovalStatus::Approved,
-                'version' => 1,
-                'description' => 'Perfil geral CLT urbana: adicional noturno de 20%, hora de 52m30s, janela das 22h às 05h, prorrogação Súmula 60 TST e compensação da prorrogação em 12x36 (Art. 59-A).',
-                'configuration' => [
-                    'night_start_time' => '22:00',
-                    'night_end_time' => '05:00',
-                    'additional_percentage' => 20.0,
-                    'reduced_hour_seconds' => 3150,
-                    'apply_reduced_hour' => true,
-                    'apply_extension' => true,
-                    'scale_12x36_compensates_extension' => true,
-                    'scale_12x36_compensates_holidays' => true,
-                    'holiday_treatment' => 'scale_offset',
-                    'deduct_break_from_night' => true,
-                    'allowed_modalities' => ['standard', '12x36', '6x1'],
-                ],
-            ], $attributes)
+            $defaults
         );
+    }
+
+    /**
+     * Atributos oficiais do perfil Servidor Federal (sem persistir no banco).
+     *
+     * @param  array<string, mixed>  $attributes
+     * @return array<string, mixed>
+     */
+    public static function federalStatutoryAttributes(array $attributes = []): array
+    {
+        return array_merge([
+            'code' => 'federal_statutory_8112',
+            'name' => 'Servidor Público Federal (Lei 8.112/1990 e Lei 15.367/2026)',
+            'legal_regime' => LegalRegime::FederalStatutory,
+            'jurisdiction' => 'federal',
+            'legal_reference' => 'Lei nº 8.112/1990, art. 75; Lei nº 15.367/2026; CF/88, art. 39, § 3º',
+            'effective_from' => '1990-12-11',
+            'approval_status' => LaborRuleApprovalStatus::Approved,
+            'version' => 1,
+            'description' => 'Estatuto dos Servidores Públicos Civis da União: adicional noturno de 25%, hora de 52m30s, janela das 22h às 05h.',
+            'configuration' => [
+                'night_start_time' => '22:00',
+                'night_end_time' => '05:00',
+                'additional_percentage' => 25.0,
+                'reduced_hour_seconds' => 3150,
+                'apply_reduced_hour' => true,
+                'apply_extension' => true,
+                'scale_12x36_compensates_extension' => false,
+                'scale_12x36_compensates_holidays' => false,
+                'holiday_treatment' => 'normal',
+                'deduct_break_from_night' => true,
+                'allowed_modalities' => ['standard', '12x36', '24x72', 'shift_turn'],
+            ],
+        ], $attributes);
+    }
+
+    /**
+     * Instancia em memória o perfil padrão Federal (Lei 8.112/1990) sem gravar no banco.
+     *
+     * @param  array<string, mixed>  $attributes
+     */
+    public static function makeFederalStatutoryProfile(array $attributes = []): self
+    {
+        return new self(self::federalStatutoryAttributes($attributes));
     }
 
     /**
@@ -465,31 +534,12 @@ class LaborRuleProfile extends Model
      */
     public static function createFederalStatutoryProfile(array $attributes = []): self
     {
+        $defaults = self::federalStatutoryAttributes($attributes);
+        unset($defaults['code']);
+
         return self::firstOrCreate(
             ['code' => 'federal_statutory_8112'],
-            array_merge([
-                'name' => 'Servidor Público Federal (Lei 8.112/1990 e Lei 15.367/2026)',
-                'legal_regime' => LegalRegime::FederalStatutory,
-                'jurisdiction' => 'federal',
-                'legal_reference' => 'Lei nº 8.112/1990, art. 75; Lei nº 15.367/2026; CF/88, art. 39, § 3º',
-                'effective_from' => '1990-12-11',
-                'approval_status' => LaborRuleApprovalStatus::Approved,
-                'version' => 1,
-                'description' => 'Estatuto dos Servidores Públicos Civis da União: adicional noturno de 25%, hora de 52m30s, janela das 22h às 05h.',
-                'configuration' => [
-                    'night_start_time' => '22:00',
-                    'night_end_time' => '05:00',
-                    'additional_percentage' => 25.0,
-                    'reduced_hour_seconds' => 3150,
-                    'apply_reduced_hour' => true,
-                    'apply_extension' => true,
-                    'scale_12x36_compensates_extension' => false,
-                    'scale_12x36_compensates_holidays' => false,
-                    'holiday_treatment' => 'normal',
-                    'deduct_break_from_night' => true,
-                    'allowed_modalities' => ['standard', '12x36', '24x72', 'shift_turn'],
-                ],
-            ], $attributes)
+            $defaults
         );
     }
 

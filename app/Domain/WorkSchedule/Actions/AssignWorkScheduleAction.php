@@ -65,7 +65,7 @@ class AssignWorkScheduleAction
         }
 
         return DB::transaction(function () use ($employee, $schedule, $from, $until, $reason, $assignedBy, $notes, $targetYear, $targetMonth) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
             $lockedEmployee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
 
             if (ClosedPeriod::isClosed($targetYear, $targetMonth)) {

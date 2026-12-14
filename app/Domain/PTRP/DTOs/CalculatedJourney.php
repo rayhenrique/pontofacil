@@ -13,6 +13,7 @@ class CalculatedJourney
      * @param  array<int, array{time: string, type: string, source: string, id: ?string}>  $effectivePunches
      * @param  array<int, string>  $treatmentNotes
      * @param  list<WorkInterval>  $previewIntervals  Intervalos físicos transitórios, fora dos snapshots.
+     * @param  list<WorkInterval>  $previewExpectedIntervals  Intervalos esperados transitórios, fora dos snapshots.
      * @param  array<int, array{date: string, type: string, name: string, scope: string, work_behavior: string}>  $calendarSnapshot  Snapshot dos eventos de calendário utilizados na apuração
      */
     public function __construct(
@@ -69,6 +70,10 @@ class CalculatedJourney
         public ?array $occurrence = null,
         public bool $occurrenceConflict = false,
         public bool $pendingOccurrence = false,
+        private array $previewExpectedIntervals = [],
+        private ?WorkInterval $previewShiftSpan = null,
+        private int $previewShiftBreakMinutes = 0,
+        private ?string $previewTimezone = null,
     ) {}
 
     public function grossBalanceMinutes(): int
@@ -85,6 +90,33 @@ class CalculatedJourney
     public function hasWorkDuring(WorkInterval $window): bool
     {
         return array_any($this->previewIntervals, fn (WorkInterval $worked) => $worked->overlaps($window->start, $window->end));
+    }
+
+    /** @return list<WorkInterval> */
+    public function previewWorkedIntervals(): array
+    {
+        return $this->previewIntervals;
+    }
+
+    /** @return list<WorkInterval> */
+    public function previewExpectedIntervals(): array
+    {
+        return $this->previewExpectedIntervals;
+    }
+
+    public function previewShiftSpan(): ?WorkInterval
+    {
+        return $this->previewShiftSpan;
+    }
+
+    public function previewShiftBreakMinutes(): int
+    {
+        return $this->previewShiftBreakMinutes;
+    }
+
+    public function previewTimezone(): ?string
+    {
+        return $this->previewTimezone;
     }
 
     public static function formatMinutes(int $minutes, bool $withSign = false): string

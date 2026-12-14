@@ -102,8 +102,12 @@ class WorkSchedule extends Model
      * da escala e perfil normativo aprovado com a modalidade permitida,
      * configurado pelo RH. Nenhuma norma municipal ou estadual é presumida.
      */
-    public function modalityAuthorizationErrorFor(Employee $employee, ?CarbonInterface $date = null): ?string
-    {
+    public function modalityAuthorizationErrorFor(
+        Employee $employee,
+        ?CarbonInterface $date = null,
+        ?LaborRuleProfile $preloadedProfile = null,
+        bool $usePreloadedProfile = false,
+    ): ?string {
         $modality = $this->modality;
         $modalityName = $modality?->label() ?? 'Especial';
         $targetDate = $date ?? Carbon::today();
@@ -126,7 +130,9 @@ class WorkSchedule extends Model
             return null;
         }
 
-        $profile = $employee->getLaborRuleProfileForDate($targetDate);
+        $profile = $usePreloadedProfile
+            ? $preloadedProfile
+            : $employee->getLaborRuleProfileForDate($targetDate);
 
         if ($profile === null) {
             $regimeName = $employee->legal_regime?->label() ?? 'não informado';

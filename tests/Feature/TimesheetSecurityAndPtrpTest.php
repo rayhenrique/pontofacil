@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Domain\Company\Services\CurrentCompany;
+use App\Enums\LegalRegime;
 use App\Enums\ShiftStatus;
 use App\Enums\ShiftType;
 use App\Enums\UserRole;
@@ -230,6 +231,7 @@ class TimesheetSecurityAndPtrpTest extends TestCase
     public function test_night_shift_crossing_midnight_calculates_correctly(): void
     {
         [$user, $emp] = $this->createEmployeeUser('Plantonista Noturno', 'noturno@test.com');
+        $emp->update(['legal_regime' => LegalRegime::CLT]);
         $nightDate = Carbon::create(2026, 10, 3, 0, 0, 0, 'America/Maceio');
         $nextDate = Carbon::create(2026, 10, 4, 0, 0, 0, 'America/Maceio');
 

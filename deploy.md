@@ -1,213 +1,147 @@
-# Guia de Deploy - PontoFácil (CloudPanel na Hostinger VPS)
+# Guia de Deploy e Atualização — PontoFácil 2.7 (Single-Tenant)
 
-Este documento descreve o passo a passo exato para realizar o deploy do sistema PontoFácil em uma VPS da Hostinger utilizando o painel de gerenciamento **CloudPanel**.
+Este documento define os requisitos mínimos de infraestrutura, o procedimento de instalação, a atualização segura de instalações existentes (upgrade a partir de `master`), a proteção de anexos privados (LGPD) e o rollback sem reexposição pública.
 
-## 1. Criação do Site no CloudPanel
+## 1. Requisitos Mínimos de Infraestrutura
 
-1. Acesse o seu painel do CloudPanel.
-2. Navegue até a seção **Sites** e clique em **Add Site**.
-3. Escolha a opção **Create a PHP Site** (ou o template específico do Laravel, se disponível).
-4. Preencha os dados conforme seu ambiente:
-   - **Nome do domínio:** `pontofacil.kltecnologia.com`
-   - **Versão do PHP:** `PHP 8.2` (ou superior, ex: 8.3 ou 8.5 conforme prints). O Laravel mais recente requer no mínimo PHP 8.2.
-   - **Diretório raiz (Document Root):** Certifique-se de que aponte para a pasta `public`. Ex: `/home/kltecnologia-pontofacil/htdocs/pontofacil.kltecnologia.com/public`
-   - Crie um usuário de sistema e anote a senha gerada (ou gere uma chave SSH para maior segurança).
-5. Clique em **Criar (Create)**.
+- **PHP:** `>= 8.3` conforme `composer.json` (`"php": "^8.3"`, Laravel 13, Livewire 4); validado na versão **8.5**. Extensões obrigatórias: `pdo_mysql`, `mbstring`, `openssl`, `intl`, `bcmath`, `fileinfo`, `ctype`, `json`, `xml`, `tokenizer`.
+- **Banco de Dados:** MySQL 8.0+ / 8.4+ ou MariaDB equivalente com **engine InnoDB obrigatória em todas as tabelas** (necessária para transações, rollback e bloqueios de linha `FOR UPDATE` / `FOR SHARE`).
+- **Node.js / npm:** Node.js `>= 22.12` com npm para compilação dos assets (Tailwind CSS 4 / Vite 8).
+- **Servidor Web:** Nginx ou Apache com **Document Root apontando exclusivamente para `public/`** (nunca para a raiz do projeto nem para `storage/app/private`).
+- **Timeouts e memória (competências densas):** configure `memory_limit >= 256M` no PHP-FPM e alinhe `max_execution_time`, `request_terminate_timeout` (PHP-FPM) e `fastcgi_read_timeout` (Nginx) acima de **60 s** (mantendo p95 de apuração/relatório abaixo de 50% do menor timeout efetivo da pilha; alvo operacional de 25 s). Homologue o tempo real com volume representativo da instalação antes de ativar módulos em produção.
 
-## 2. Configuração do Banco de Dados
+## 2. Instalação Inicial (CloudPanel / VPS)
 
-1. Ainda no CloudPanel, acesse o site recém-criado clicando sobre o domínio.
-2. Vá até a aba **Bancos de Dados (Databases)**.
-3. Clique em **Adicionar novo banco de dados (Add Database)**.
-4. Preencha os campos:
-   - **Nome do banco de dados:** `pontofacil`
-   - **Nome de usuário:** `pontofacil` (ou de sua preferência)
-   - **Senha:** Gere uma senha forte e **anote-a**.
-5. Clique em **Adicionar banco de dados**.
-
-## 3. Configuração do Repositório (Git) e Instalação
-
-A forma mais recomendada para fazer o deploy é via SSH, conectando-se ao servidor e clonando o repositório público ou privado do GitHub.
-
-1. Acesse o servidor via SSH com o usuário do site criado no Passo 1:
+1. Crie o site PHP (`>= 8.3`, recomendado `8.5`) com Document Root em `<APP_DIR>/public`.
+2. Crie o banco MySQL dedicado da instalação (arquitetura single-tenant: um banco, um `.env` e um diretório `storage` exclusivos por município/empresa) com charset `utf8mb4` / `utf8mb4_unicode_ci` e engine padrão `InnoDB`.
+3. Clone o repositório e instale as dependências:
    ```bash
-   ssh kltecnologia-pontofacil@72.60.142.2
-   ```
-2. Navegue até o diretório do projeto:
-   ```bash
-   cd htdocs/pontofacil.kltecnologia.com
-   ```
-3. Se o diretório não estiver vazio, limpe os arquivos padrão (cuidado ao deletar):
-   ```bash
-   rm -rf * .env* .git*
-   ```
-4. Clone o repositório do projeto (como ele é privado, você precisará configurar uma chave SSH Deploy Key no GitHub ou usar um token de acesso):
-   ```bash
-   git clone https://github.com/rayhenrique/pontofacil.git .
-   ```
-5. Instale as dependências do PHP usando o Composer:
-   ```bash
-   composer install --optimize-autoloader --no-dev
-   ```
-6. Instale as dependências do Node (para compilar o CSS/JS via Vite):
-   ```bash
-   npm install
+   composer install --optimize-autoloader --no-dev --no-interaction
+   npm ci --ignore-scripts
    npm run build
    ```
-
-## 4. Configuração do Ambiente (.env)
-
-1. Copie o arquivo de exemplo para gerar o seu `.env` oficial de produção:
-   ```bash
-   cp .env.example .env
-   ```
-2. Edite o arquivo `.env` (você pode usar o editor `nano .env` no terminal ou usar o Gerenciador de Arquivos do próprio CloudPanel na aba "Arquivos"):
+4. Configure o `.env` a partir de `.env.example` preservando `PONTOFACIL_OCCURRENCES_UI_ENABLED=false` até homologação municipal formal:
    ```env
    APP_NAME=PontoFácil
    APP_ENV=production
-   APP_KEY= # (Será gerada no próximo passo)
    APP_DEBUG=false
-   APP_URL=https://pontofacil.kltecnologia.com
-
+   APP_URL=https://seu-dominio.gov.br
    APP_TIMEZONE=America/Maceio
    APP_LOCALE=pt_BR
    APP_FALLBACK_LOCALE=pt_BR
-   APP_FAKER_LOCALE=pt_BR
 
    DB_CONNECTION=mysql
    DB_HOST=127.0.0.1
    DB_PORT=3306
    DB_DATABASE=pontofacil
    DB_USERNAME=pontofacil
-   DB_PASSWORD=sua_senha_segura_aqui
+   DB_PASSWORD=senha_forte_unica
+
+   FILESYSTEM_DISK=local
+   PONTOFACIL_OCCURRENCES_UI_ENABLED=false
    ```
-3. Gere a chave de segurança da aplicação:
+5. Gere a chave (somente em instalação nova; **nunca sobrescreva `APP_KEY` de ambiente existente**):
    ```bash
-   php artisan key:generate
+   php artisan key:generate --no-interaction
    ```
-
-## 5. Banco de Dados e Permissões
-
-1. Execute as migrações para construir a estrutura do banco de dados (tabelas de setores, funcionários, ponto, etc):
+6. Aplique migrations, publique assets e ajuste permissões (mantendo `storage/app/private` restrito ao usuário do PHP-FPM):
    ```bash
-   php artisan migrate --force
+   php artisan migrate --force --no-interaction
+   php artisan livewire:publish --assets --no-interaction
+   php artisan storage:link --no-interaction
+   mkdir -p storage/app/private/treatment_attachments storage/app/private/occurrences
+   chmod 750 storage/app/private storage/app/private/treatment_attachments storage/app/private/occurrences
+   chmod -R 775 storage/framework storage/logs bootstrap/cache
    ```
-2. Ajuste as permissões das pastas de cache e armazenamento (essencial para o Laravel):
+7. Gere os caches de produção e habilite HTTPS (Let's Encrypt / TLS):
    ```bash
-   chmod -R 775 storage bootstrap/cache
-   chown -R kltecnologia-pontofacil:kltecnologia-pontofacil storage bootstrap/cache
+   php artisan config:cache --no-interaction
+   php artisan route:cache --no-interaction
+   php artisan view:cache --no-interaction
+   php artisan event:cache --no-interaction
    ```
 
-## 6. Otimizações Finais de Produção
+## 3. Verificação Prévia de InnoDB, Backup e Teste de Restauração
 
-Para garantir máxima performance do sistema em ambiente produtivo, execute a sequência oficial de otimização do Laravel:
+Antes de qualquer atualização em instalação existente:
 
-```bash
-php artisan config:cache
-php artisan route:cache
-php artisan view:cache
-```
+1. **Inventário somente leitura de InnoDB** (deve retornar 0 linhas):
+   ```sql
+   SELECT TABLE_NAME, ENGINE
+   FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE()
+     AND TABLE_TYPE = 'BASE TABLE'
+     AND UPPER(ENGINE) <> 'INNODB';
+   ```
+   Caso alguma tabela esteja fora de `InnoDB`, converta e valide antes de prosseguir.
+2. **Backup completo consistente (banco + armazenamento privado + `.env`) fora da raiz web:**
+   ```bash
+   BACKUP_DIR="/var/backups/pontofacil/$(date +%Y%m%d_%H%M%S)"
+   mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
+   mysqldump --single-transaction --routines --triggers --hex-blob -u pontofacil -p pontofacil | gzip > "$BACKUP_DIR/db.sql.gz"
+   tar -czf "$BACKUP_DIR/storage_private.tar.gz" -C "$APP_DIR" storage/app/private storage/app/public
+   cp "$APP_DIR/.env" "$BACKUP_DIR/.env.bak"
+   sha256sum "$BACKUP_DIR"/* > "$BACKUP_DIR/SHA256SUMS"
+   ```
+3. **Teste de restauração em banco descartável** (antes da janela de produção):
+   ```bash
+   mysql -e "CREATE DATABASE pontofacil_restore_check CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+   gunzip -c "$BACKUP_DIR/db.sql.gz" | mysql pontofacil_restore_check
+   mysql -e "SELECT COUNT(*) AS tabelas FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'pontofacil_restore_check';"
+   mysql -e "DROP DATABASE pontofacil_restore_check;"
+   ```
 
-## 7. Certificado SSL (HTTPS)
+## 4. Atualização Segura de Instalações Existentes (Upgrade `master` → `2.7`)
 
-1. Volte ao CloudPanel e acesse a aba **SSL/TLS**.
-2. Clique em **New Let's Encrypt Certificate** (Certificado Let's Encrypt).
-3. Confirme a emissão (seu domínio precisa já estar apontando para o IP da VPS no seu provedor de DNS/Hostinger).
-4. Aguarde a validação. A partir desse momento, o sistema abrirá perfeitamente seguro via `https://`.
-## 8. Atualizando o Sistema (Deploy Contínuo)
+Todas as 6 migrations da versão 2.7 são **aditivas/não destrutivas** (`clinical_access_grants`, metadados de anexo em `treatment_events`, `employee_occurrences`, `employee_occurrence_revisions`, `occurrence_snapshot` em `closed_period_employee_snapshots` e vínculo compensatório em `employee_occurrences`).
 
-Sempre que você realizar alterações no código localmente e fizer o `push` para o GitHub, siga estes passos para refletir a atualização na VPS.
+1. Confirme `PONTOFACIL_OCCURRENCES_UI_ENABLED=false` no `.env` (padrão seguro; a UI de ocorrências só deve ser ativada após homologação normativa municipal).
+2. Execute o script controlado `deploy.sh` (passando `APP_DIR`, `DEPLOY_BRANCH`, `DEPLOY_USER` e, se desejar, `MAINTENANCE_SECRET` via ambiente) ou os passos equivalentes:
+   ```bash
+   APP_DIR="/home/usuario/htdocs/pontofacil" DEPLOY_BRANCH="master" DEPLOY_USER="usuario" ./deploy.sh
+   ```
+3. O script valida `PHP >= 8.3`, audita `InnoDB` no banco, ativa manutenção, atualiza código, executa `composer install --no-dev`, `php artisan migrate --force`, `npm ci --ignore-scripts && npm run build`, cria `storage/app/private/*` com permissão `750`, recria caches, confirma `occurrences.ui_enabled` e retoma o serviço.
 
-### Opção A: Executar o Script Automático (Recomendado)
+## 5. Proteção de Anexos Privados e Migração Verificada (LGPD)
 
-Na sua sessão SSH (como `root` ou como `kltecnologia-pontofacil`):
+O symlink `public/storage` atende exclusivamente ativos públicos (ex.: logotipo em `storage/app/public/company`). **Anexos médicos, comprovantes de tratamento e anexos de ocorrências residem exclusivamente no disco privado (`storage/app/private/treatment_attachments` e `storage/app/private/occurrences`)**, servidos apenas por rotas autenticadas com cabeçalhos `Cache-Control: private, no-store, max-age=0` e `X-Content-Type-Options: nosniff`.
 
-```bash
-cd /home/kltecnologia-pontofacil/htdocs/pontofacil.kltecnologia.com
-git config --global --add safe.directory /home/kltecnologia-pontofacil/htdocs/pontofacil.kltecnologia.com
-git fetch --all && git reset --hard origin/master
-chmod +x deploy.sh
-./deploy.sh
-```
+### 5.1 Bloqueio Obrigatório no Nginx e no Apache
 
-### Opção B: Passo a Passo Manual
+- **Apache:** já protegido em `public/.htaccess` (`RewriteRule ^storage/(treatment_attachments|occurrences)(/.*)?$ - [F,L,NC]`).
+- **Nginx (CloudPanel → aba Vhost):** adicione **antes** das diretivas de arquivos estáticos e recarregue (`nginx -t && systemctl reload nginx`):
+  ```nginx
+  location ^~ /storage/treatment_attachments {
+      deny all;
+      return 403;
+  }
 
-Se preferir rodar manualmente comando a comando:
+  location ^~ /storage/occurrences {
+      deny all;
+      return 403;
+  }
+  ```
 
-```bash
-cd /home/kltecnologia-pontofacil/htdocs/pontofacil.kltecnologia.com
-git config --global --add safe.directory /home/kltecnologia-pontofacil/htdocs/pontofacil.kltecnologia.com
-git fetch --all && git reset --hard origin/master
+### 5.2 Migração Verificada de Anexos Legados
 
-# Pacotes e Banco
-composer install --optimize-autoloader --no-dev
-php artisan migrate --force
-
-# Publicar assets do Livewire (essencial no Nginx do CloudPanel)
-php artisan livewire:publish --assets
-
-# Garantir symlink público do storage para arquivos e logotipo
-php artisan storage:link
-
-# Compilar CSS e JS
-npm install
-npm run build
-
-# Limpar e recriar caches
-php artisan optimize:clear
-php artisan config:cache
-php artisan route:cache
-php artisan view:cache
-
-# Ajustar permissões para o CloudPanel
-chown -R kltecnologia-pontofacil:kltecnologia-pontofacil .
-chmod -R 775 storage bootstrap/cache
-```
-
-## 9. Segurança de Dados Clínicos e Migração de Anexos Legados (LGPD)
-
-O symlink `public/storage` destina-se exclusivamente a ativos públicos (como o logotipo institucional em `storage/app/public/company`). **Anexos médicos e comprovantes de tratamento devem residir apenas no disco privado (`storage/app/private/treatment_attachments`)**.
-
-### 9.1 Bloqueio Obrigatório no Nginx (CloudPanel)
-
-No vhost do site no CloudPanel (aba **Vhost**), adicione a regra abaixo **antes** das diretivas de arquivos estáticos para bloquear qualquer tentativa de leitura direta via URL pública (complementando a regra equivalente já presente em `public/.htaccess`):
-
-```nginx
-location ^~ /storage/treatment_attachments {
-    deny all;
-    return 403;
-}
-```
-
-Teste e recarregue o Nginx (`nginx -t && systemctl reload nginx`).
-
-### 9.2 Migração Verificada de Anexos Legados
-
-Antes de remover acessos públicos em ambientes que possuíam anexos legados no disco `public`:
-
-1. Realize backup completo do banco de dados e da pasta `storage/app/` em local privado fora da raiz web.
-2. Coloque o sistema em manutenção (`php artisan down`) e aplique as migrations (`php artisan migrate --force`).
-3. Simule a migração sem gravar ou excluir arquivos:
+1. Em manutenção, após backup e `php artisan migrate --force`, execute primeiro a simulação sem gravar nem remover arquivos:
    ```bash
    php artisan privacy:migrate-treatment-attachments --dry-run
    ```
-4. Execute a migração verificada (copia para `storage/app/private`, valida tamanho e SHA-256, atualiza `treatment_events` e somente então remove a cópia em `public`; é idempotente e suporta retomada segura):
+2. Revise o resumo e execute a migração efetiva (copia para `storage/app/private`, valida tamanho e SHA-256, atualiza `treatment_events` e só então remove o arquivo de `public`; é idempotente e retomável):
    ```bash
    php artisan privacy:migrate-treatment-attachments
    ```
-5. Caso o resumo indique `Órfãos remanescentes no disco public > 0`, audite e remova manualmente após conferência para que nenhum documento clínico permaneça sob `storage/app/public/treatment_attachments`.
-6. Remova qualquer variável legada `CLINICAL_ACCESS_USER_IDS` do `.env` e registre concessões clínicas estritamente necessárias via `/admin/users` por administrador distinto (tabela auditada `clinical_access_grants`). Em instalações com **administrador único ativo**, utilize exclusivamente via SSH no servidor (com confirmação explícita, operador e justificativa auditada):
+3. Se houver órfãos em `storage/app/public/treatment_attachments`, audite-os e remova-os manualmente para que nenhum documento clínico permaneça em área pública.
+4. Remova qualquer variável legada `CLINICAL_ACCESS_USER_IDS` do `.env`. Concessões clínicas são geridas via `/admin/users` (tabela auditada `clinical_access_grants`, exigindo administrador distinto). Apenas em instalação com **administrador único ativo**, utilize via SSH no servidor:
    ```bash
    php artisan privacy:grant-clinical-access --email=admin@entidade --scope=sector --sector=ID --days=7 --operator="operador-ssh" --reason="Justificativa institucional formal" --confirm-break-glass
    ```
-7. Recrie caches e retome o serviço (`php artisan optimize:clear && php artisan config:cache && php artisan route:cache && php artisan view:cache && php artisan up`).
 
-### 9.3 Rollback Seguro (Sem Reexposição Pública)
+## 6. Rollback Seguro (Sem Reexposição Pública)
 
-- **Nunca** mova ou copie arquivos de `storage/app/private/treatment_attachments` de volta para `storage/app/public/treatment_attachments`.
-- Mantenha permanentemente o bloco `location ^~ /storage/treatment_attachments` no Nginx e a regra em `public/.htaccess`.
-- Em rollback de código da aplicação, preserve as tabelas/colunas aditivas (`clinical_access_grants` e metadados de anexo em `treatment_events`) para não destruir a trilha de auditoria nem os hashes SHA-256 verificados.
-
----
-
-**Desenvolvido por KL Tecnologia.**
+- **Nunca** copie ou mova arquivos de `storage/app/private/*` de volta para `storage/app/public/*`.
+- Mantenha permanentemente os bloqueios do Nginx (`location ^~ /storage/treatment_attachments` e `/storage/occurrences`) e do `public/.htaccess`.
+- **Rollback de código:** volte à tag/commit anterior, recrie caches (`optimize:clear`, `config:cache`, `route:cache`, `view:cache`) e **preserve** as tabelas e colunas aditivas da v2.7 para não destruir a trilha de auditoria (`clinical_access_grants`, `employee_occurrences`, `occurrence_snapshot`, hashes SHA-256).
+- **Rollback de banco (somente em incidente crítico antes de operação produtiva):** utilize o dump validado na Seção 3 em vez de executar `migrate:rollback` sobre dados já produzidos. As migrations da v2.7 incluem trava de proteção contra perda de dados em `down()` quando há registros preenchidos.
+- **Desativação imediata da UI de ocorrências:** defina `PONTOFACIL_OCCURRENCES_UI_ENABLED=false` no `.env`, execute `php artisan config:cache` e reinicie workers/PHP-FPM.

@@ -3,7 +3,6 @@
 namespace App\Domain\PTRP\Services;
 
 use App\Domain\Company\Services\SectorScopeService;
-use App\Domain\LaborRules\DTOs\WorkInterval;
 use App\Domain\LaborRules\OccurrenceRules;
 use App\Domain\PTRP\Actions\CalculateDailyJourneyAction;
 use App\Domain\PTRP\DTOs\DailyJourneyPrefetch;
@@ -37,6 +36,7 @@ class EmployeeOccurrenceService
         private SectorScopeService $scope,
         private OccurrenceConflictService $conflicts,
         private CompensatoryRestService $compensatory,
+        private OccurrenceCoverageService $coverage,
     ) {}
 
     /**
@@ -100,7 +100,7 @@ class EmployeeOccurrenceService
         $key = hash('sha256', $key);
 
         return DB::transaction(function () use ($actor, $employeeId, $action, $key, $id, $version, $motivation, $data, $bytes, $sha, $digest) {
-            Company::query()->sharedLock()->firstOrFail(['id']);
+            Company::query()->orderBy('id')->sharedLock()->firstOrFail();
             $employee = Employee::lockForUpdate()->findOrFail($employeeId);
             $actor = User::sharedLock()->find($actor->id) ?? throw new AuthorizationException;
             if (! $employee->user_id || ! User::sharedLock()->find($employee->user_id)) {
@@ -363,8 +363,12 @@ class EmployeeOccurrenceService
             prefetch: new DailyJourneyPrefetch(readOnly: true, occurrences: []),
         );
 
-        if (! $baseline->hasSchedule || $baseline->reviewReason !== null || $baseline->isIncomplete) {
+        if (! $baseline->hasSchedule || $baseline->reviewReason !== null || $baseline->isIncomplete || $baseline->isInProgress) {
             throw new DomainException('Jornada exige conciliação antes de aprovar a folga compensatória.');
+        }
+
+        if ($baseline->previewTimezone() !== null && $record->timezone !== $baseline->previewTimezone()) {
+            throw new DomainException('Fuso horário da ocorrência incompatível com o estabelecimento na data do gozo.');
         }
 
         if ($baseline->scheduledMinutes <= 0) {
@@ -383,15 +387,19 @@ class EmployeeOccurrenceService
             throw new DomainException('Trabalho registrado excede a jornada exigível após a folga compensatória.');
         }
 
-        if (CompensatoryRestService::hasExplicitWindow($record->start_date, $record->starts_at_local, $record->ends_at_local)) {
-            $window = new WorkInterval(
-                CarbonImmutable::parse($record->starts_at_local, $record->timezone),
-                CarbonImmutable::parse($record->ends_at_local, $record->timezone),
-                'compensatory'
-            );
-            if ($baseline->hasWorkDuring($window)) {
-                throw new DomainException('Trabalho registrado coincide com a janela da folga compensatória.');
-            }
+        $windowError = $this->coverage->validateCompensatoryWindow(
+            startDate: $record->start_date,
+            fromLocal: $record->starts_at_local,
+            untilLocal: $record->ends_at_local,
+            timezone: $record->timezone,
+            minutes: $minutes,
+            expectedIntervals: $baseline->previewExpectedIntervals(),
+            workedIntervals: $baseline->previewWorkedIntervals(),
+            shiftSpan: $baseline->previewShiftSpan(),
+            shiftBreakMinutes: $baseline->previewShiftBreakMinutes(),
+        );
+        if ($windowError !== null) {
+            throw new DomainException($windowError);
         }
 
         return $eval;

@@ -65,7 +65,7 @@ class ReviewMonthlyAttendanceAction
         $fingerprint = $batch->fingerprintFor($employee);
 
         return DB::transaction(function () use ($employee, $year, $month, $reviewer, $finalStatus, $trimmedReservation, $fingerprint) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
 
             if (ClosedPeriod::isClosed($year, $month)) {
                 throw new \DomainException(sprintf(

@@ -365,6 +365,7 @@ final class OccurrenceCoverageService
                 expectedIntervals: $expectedIntervals,
                 workedIntervals: $workedIntervals,
                 shiftSpan: $shiftSpan,
+                shiftBreakMinutes: $shiftBreakMinutes,
                 pending: $pending,
             );
         }
@@ -432,6 +433,60 @@ final class OccurrenceCoverageService
     }
 
     /**
+     * Valida a compatibilidade da janela horária explícita de uma folga compensatória
+     * com os intervalos esperados, o plantão e o trabalho registrado.
+     * Retorna null se compatível, ou a mensagem descritiva da incompatibilidade.
+     *
+     * @param  list<WorkInterval>  $expectedIntervals
+     * @param  list<WorkInterval>  $workedIntervals
+     */
+    public function validateCompensatoryWindow(
+        string $startDate,
+        string $fromLocal,
+        string $untilLocal,
+        string $timezone,
+        int $minutes,
+        array $expectedIntervals,
+        array $workedIntervals,
+        ?WorkInterval $shiftSpan,
+        int $shiftBreakMinutes = 0,
+    ): ?string {
+        if (! CompensatoryRestService::hasExplicitWindow($startDate, $fromLocal, $untilLocal)) {
+            return null;
+        }
+
+        $start = CarbonImmutable::parse($fromLocal, $timezone);
+        $end = CarbonImmutable::parse($untilLocal, $timezone);
+        if ($end->lte($start)) {
+            return 'A janela da folga compensatória é inválida.';
+        }
+
+        $window = new WorkInterval($start, $end, 'compensatory');
+        foreach ($workedIntervals as $worked) {
+            if ($window->overlaps($worked->start, $worked->end)) {
+                return 'Trabalho registrado coincide com a janela da folga compensatória.';
+            }
+        }
+
+        if ($expectedIntervals !== []) {
+            $eligibleInWindow = $this->intersectionMinutes([$window], $expectedIntervals);
+            if ($eligibleInWindow !== $minutes) {
+                return 'A janela da folga compensatória é incompatível com a jornada prevista ou com os minutos do crédito.';
+            }
+        } elseif ($shiftSpan !== null) {
+            if ($window->start->lt($shiftSpan->start) || $window->end->gt($shiftSpan->end)) {
+                return 'A janela da folga compensatória está fora do intervalo do plantão previsto.';
+            }
+            $windowMinutes = (int) $window->start->diffInMinutes($window->end);
+            if ($windowMinutes < $minutes || $windowMinutes > ($minutes + max(0, $shiftBreakMinutes))) {
+                return 'A duração da janela da folga compensatória é incompatível com os minutos do crédito.';
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param  array<string, mixed>  $applied
      * @param  list<WorkInterval>  $expectedIntervals
      * @param  list<WorkInterval>  $workedIntervals
@@ -447,6 +502,7 @@ final class OccurrenceCoverageService
         array $expectedIntervals,
         array $workedIntervals,
         ?WorkInterval $shiftSpan,
+        int $shiftBreakMinutes,
         bool $pending,
     ): array {
         $minutes = (int) ($applied['compensated_minutes'] ?? 0);
@@ -462,28 +518,19 @@ final class OccurrenceCoverageService
             return $this->conflictResult($planned, $pending);
         }
 
-        if (CompensatoryRestService::hasExplicitWindow($applied['start_date'], $applied['from'], $applied['until'])) {
-            $start = CarbonImmutable::parse($applied['from'], $timezone);
-            $end = CarbonImmutable::parse($applied['until'], $timezone);
-            if ($end->lte($start)) {
-                return $this->conflictResult($planned, $pending);
-            }
-            $window = new WorkInterval($start, $end, 'compensatory');
-            foreach ($workedIntervals as $worked) {
-                if ($window->overlaps($worked->start, $worked->end)) {
-                    return $this->conflictResult($planned, $pending);
-                }
-            }
-            if ($expectedIntervals !== []) {
-                $eligibleInWindow = $this->intersectionMinutes([$window], $expectedIntervals);
-                if ($eligibleInWindow !== $minutes) {
-                    return $this->conflictResult($planned, $pending);
-                }
-            } elseif ($shiftSpan !== null) {
-                if ($window->start->lt($shiftSpan->start) || $window->end->gt($shiftSpan->end)) {
-                    return $this->conflictResult($planned, $pending);
-                }
-            }
+        $windowError = $this->validateCompensatoryWindow(
+            startDate: $applied['start_date'],
+            fromLocal: $applied['from'],
+            untilLocal: $applied['until'],
+            timezone: $timezone,
+            minutes: $minutes,
+            expectedIntervals: $expectedIntervals,
+            workedIntervals: $workedIntervals,
+            shiftSpan: $shiftSpan,
+            shiftBreakMinutes: $shiftBreakMinutes,
+        );
+        if ($windowError !== null) {
+            return $this->conflictResult($planned, $pending);
         }
 
         return [

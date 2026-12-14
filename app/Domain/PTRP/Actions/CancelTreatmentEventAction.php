@@ -5,6 +5,7 @@ namespace App\Domain\PTRP\Actions;
 use App\Domain\Company\Services\SectorScopeService;
 use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Services\TreatmentPrivacyService;
+use App\Domain\WorkSchedule\Services\ShiftMidnightService;
 use App\Models\ClosedPeriod;
 use App\Models\Company;
 use App\Models\Employee;
@@ -38,7 +39,7 @@ class CancelTreatmentEventAction
         }
 
         return DB::transaction(function () use ($event, $actor, $trimmedReason) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
             $employeeId = $event->employee_id ?? $event->employment_id;
             if ($employeeId !== null) {
                 Employee::whereKey($employeeId)->lockForUpdate()->first(['id']);
@@ -65,15 +66,23 @@ class CancelTreatmentEventAction
                 throw new \DomainException('Somente solicitações pendentes ou aprovadas podem ser canceladas ou revertidas.');
             }
 
-            if (ClosedPeriod::isClosed($lockedEvent->effective_at->year, $lockedEvent->effective_at->month)) {
-                throw new \DomainException(sprintf(
-                    'Não é possível cancelar ou reverter tratamentos em competência fechada (%02d/%04d). Reabra a competência para efetuar alterações.',
-                    $lockedEvent->effective_at->month,
-                    $lockedEvent->effective_at->year
-                ));
-            }
+            $lockedEvent->loadMissing(['employee.sector.establishment', 'employee.user']);
 
-            $lockedEvent->loadMissing(['employee.sector', 'employee.user']);
+            $affectedCompetences = app(ShiftMidnightService::class)->affectedCompetencesForTreatment($lockedEvent, $lockedEvent->employee);
+            foreach ($affectedCompetences as $competence) {
+                $lockedPeriod = ClosedPeriod::where('year', $competence['year'])
+                    ->where('month', $competence['month'])
+                    ->sharedLock()
+                    ->first(['status']);
+
+                if ($lockedPeriod !== null && $lockedPeriod->status === 'closed') {
+                    throw new \DomainException(sprintf(
+                        'Não é possível cancelar ou reverter tratamentos em competência fechada (%02d/%04d). Reabra a competência para efetuar alterações.',
+                        $competence['month'],
+                        $competence['year']
+                    ));
+                }
+            }
 
             $isPending = ($lockedEvent->status === TreatmentEventStatus::Pending);
 
@@ -135,17 +144,23 @@ class CancelTreatmentEventAction
                 'cancellation_reason' => $trimmedReason,
             ]);
 
-            // Se o tratamento revertido estava aprovado e a competência estiver aberta, invalida a conferência anterior
+            // Se o tratamento revertido estava aprovado, invalida a conferência de todas as competências afetadas
             if (! $isPending) {
                 $empId = $lockedEvent->employee_id ?? $lockedEvent->employment_id;
-                if ($empId && ! ClosedPeriod::isClosed($lockedEvent->effective_at->year, $lockedEvent->effective_at->month)) {
-                    MonthlyAttendanceReview::where('employee_id', $empId)
-                        ->where('year', $lockedEvent->effective_at->year)
-                        ->where('month', $lockedEvent->effective_at->month)
-                        ->update([
-                            'fingerprint' => null,
-                            'has_unresolved_occurrences' => true,
-                        ]);
+                if ($empId) {
+                    foreach ($affectedCompetences as $competence) {
+                        $reviewIds = MonthlyAttendanceReview::where('employee_id', $empId)
+                            ->where('year', $competence['year'])
+                            ->where('month', $competence['month'])
+                            ->pluck('id');
+                        if ($reviewIds->isNotEmpty()) {
+                            MonthlyAttendanceReview::whereIn('id', $reviewIds)
+                                ->update([
+                                    'fingerprint' => null,
+                                    'has_unresolved_occurrences' => true,
+                                ]);
+                        }
+                    }
                 }
             }
 
@@ -156,6 +171,8 @@ class CancelTreatmentEventAction
                 'status' => $targetStatus->value,
                 'is_clinical' => app(TreatmentPrivacyService::class)->isClinical($lockedEvent),
             ]);
+
+            $event->refresh();
 
             return $lockedEvent;
         });

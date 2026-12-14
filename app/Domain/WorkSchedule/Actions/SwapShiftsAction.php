@@ -35,7 +35,7 @@ class SwapShiftsAction
         ?ShiftAssignment $replacementShift = null,
     ): ShiftAssignment {
         return DB::transaction(function () use ($originalShift, $replacementEmployee, $reason, $assignedBy, $replacementShift) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
             $actor = User::withTrashed()->sharedLock()->findOrFail($assignedBy->getKey());
             $this->scope->authorizeSchedules($actor);
 

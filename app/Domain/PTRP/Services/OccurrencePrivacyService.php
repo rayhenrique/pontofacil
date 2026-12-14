@@ -12,6 +12,20 @@ use Illuminate\Support\Facades\Storage;
 
 final class OccurrencePrivacyService
 {
+    /** @var list<string> */
+    private const CLINICAL_CATEGORIES = [
+        'medical_certificate',
+        'medical_leave',
+    ];
+
+    /** @var list<string> */
+    private const CLINICAL_SUBTYPES = [
+        'certificate',
+        'partial_certificate',
+        'certificate_period',
+        'health_leave',
+    ];
+
     public function __construct(
         private SectorScopeService $scope,
         private TreatmentPrivacyService $privacy,
@@ -41,16 +55,23 @@ final class OccurrencePrivacyService
         $record = $this->authorized($actor, $id, 'summary');
         $employee = $record->employee;
         $owner = $employee->user_id === $actor->id;
+        $isClinical = $this->isClinicallyProtected($record);
         $grant = null;
-        if (! $owner && $record->has_sensitive_medical_data) {
+
+        if (! $owner && $isClinical) {
             $this->privacy->clearGrantCache($actor->id);
             $grant = $this->privacy->findMatchingClinicalGrant($actor, $employee);
         }
 
+        $canViewDetails = $owner
+            || ($isClinical
+                ? $grant !== null
+                : (! $actor->isAuditor() && $this->scope->canManageEmployee($actor, $employee)));
+
         return [
-            'can_view_details' => $owner || $grant !== null,
+            'can_view_details' => $canViewDetails,
             'has_attachment' => filled($record->attachment_path),
-            'has_sensitive_medical_data' => (bool) $record->has_sensitive_medical_data,
+            'has_sensitive_medical_data' => $isClinical,
         ];
     }
 
@@ -61,6 +82,19 @@ final class OccurrencePrivacyService
     {
         $record = $this->authorized($actor, $id, 'details', $version);
         $snapshot = $record->revisions()->where('version', $version ?? $record->version)->firstOrFail()->snapshot;
+
+        // Fail-closed por revisão: mesmo que o registro atual pareça administrativo,
+        // uma revisão histórica com subtipo clínico ou anexo exige titularidade ou concessão clínica.
+        $owner = $record->employee->user_id === $actor->id;
+        $revisionIsClinical = in_array((string) ($snapshot['type'] ?? ''), self::CLINICAL_SUBTYPES, true)
+            || filled($snapshot['path'] ?? null);
+
+        if (! $owner && $revisionIsClinical) {
+            $this->privacy->clearGrantCache($actor->id);
+            if ($this->privacy->findMatchingClinicalGrant($actor, $record->employee) === null) {
+                throw new AuthorizationException;
+            }
+        }
 
         return ['reason' => $snapshot['reason'], 'act' => $snapshot['act'], 'motivation' => $snapshot['motivation']];
     }
@@ -95,22 +129,48 @@ final class OccurrencePrivacyService
         $record = EmployeeOccurrence::with('employee.sector')->findOrFail($id);
         $employee = $record->employee;
         $owner = $employee->user_id === $actor->id;
-        $protected = in_array($operation, ['details', 'attachment'], true);
+        $isClinical = $this->isClinicallyProtected($record);
+        $requiresClinicalGrant = $operation === 'attachment' || ($operation === 'details' && $isClinical);
         $grant = null;
-        if ($protected && ! $owner && $record->has_sensitive_medical_data) {
+
+        if ($requiresClinicalGrant && ! $owner) {
             $this->privacy->clearGrantCache($actor->id);
             $grant = $this->privacy->findMatchingClinicalGrant($actor, $employee);
         }
-        $allowed = $owner || ($protected ? $grant !== null : $this->scope->canManageEmployee($actor, $employee));
+
+        $canManageAdmin = ! $actor->isAuditor() && $this->scope->canManageEmployee($actor, $employee);
+        $allowed = match (true) {
+            $owner => true,
+            $requiresClinicalGrant => $grant !== null,
+            $operation === 'details' => $canManageAdmin,
+            default => $this->scope->canManageEmployee($actor, $employee),
+        };
 
         Log::info('occurrence.access', [
-            'actor_id' => $actor->id, 'occurrence_id' => $record->id, 'operation' => $operation,
-            'version' => $version ?? $record->version, 'grant_id' => $grant?->id, 'allowed' => $allowed,
+            'actor_id' => $actor->id,
+            'occurrence_id' => $record->id,
+            'operation' => $operation,
+            'version' => $version ?? $record->version,
+            'clinical_protected' => $isClinical,
+            'grant_id' => $grant?->id,
+            'allowed' => $allowed,
         ]);
         if (! $allowed) {
             throw new AuthorizationException;
         }
 
         return $record;
+    }
+
+    /**
+     * Proteção fail-closed: trata como dado clínico sensível qualquer ocorrência
+     * sinalizada, de categoria/subtipo clínico ou com documento anexado.
+     */
+    private function isClinicallyProtected(EmployeeOccurrence $record): bool
+    {
+        return (bool) $record->has_sensitive_medical_data
+            || in_array((string) $record->category, self::CLINICAL_CATEGORIES, true)
+            || in_array((string) $record->subtype, self::CLINICAL_SUBTYPES, true)
+            || filled($record->attachment_path);
     }
 }

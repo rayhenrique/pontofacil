@@ -7,6 +7,7 @@ use App\Domain\PTRP\Enums\TreatmentEventStatus;
 use App\Domain\PTRP\Enums\TreatmentEventType;
 use App\Domain\PTRP\Services\OccurrenceConflictService;
 use App\Domain\PTRP\Services\TreatmentPrivacyService;
+use App\Domain\WorkSchedule\Services\ShiftMidnightService;
 use App\Models\ClosedPeriod;
 use App\Models\Company;
 use App\Models\Employee;
@@ -24,7 +25,7 @@ class ApproveTreatmentEventAction
         ?string $note = null,
     ): TreatmentEvent {
         return DB::transaction(function () use ($event, $approvedBy, $note) {
-            Company::query()->sharedLock()->first(['id']);
+            Company::query()->orderBy('id')->sharedLock()->first();
             $employeeId = $event->employee_id ?? $event->employment_id;
             if ($employeeId !== null) {
                 Employee::whereKey($employeeId)->lockForUpdate()->first(['id']);
@@ -44,15 +45,23 @@ class ApproveTreatmentEventAction
             throw new \DomainException('Somente solicitações pendentes podem ser aprovadas.');
         }
 
-        if (ClosedPeriod::isClosed($event->effective_at->year, $event->effective_at->month)) {
-            throw new \DomainException(sprintf(
-                'Não é possível aprovar tratamentos em competência fechada (%02d/%04d). Reabra a competência para efetuar alterações.',
-                $event->effective_at->month,
-                $event->effective_at->year
-            ));
-        }
+        $event->loadMissing(['employee.sector.establishment', 'employee.user']);
 
-        $event->loadMissing(['employee.sector', 'employee.user']);
+        $affectedCompetences = app(ShiftMidnightService::class)->affectedCompetencesForTreatment($event, $event->employee);
+        foreach ($affectedCompetences as $competence) {
+            $lockedPeriod = ClosedPeriod::where('year', $competence['year'])
+                ->where('month', $competence['month'])
+                ->sharedLock()
+                ->first(['status']);
+
+            if ($lockedPeriod !== null && $lockedPeriod->status === 'closed') {
+                throw new \DomainException(sprintf(
+                    'Não é possível aprovar tratamentos em competência fechada (%02d/%04d). Reabra a competência para efetuar alterações.',
+                    $competence['month'],
+                    $competence['year']
+                ));
+            }
+        }
 
         // Se o aprovador for Gestor Imediato (Manager)
         if ($approvedBy->isManager()) {
@@ -90,16 +99,22 @@ class ApproveTreatmentEventAction
             'decided_at' => now(),
         ]);
 
-        // Invalida a conferência anterior da competência aberta para exigir nova apuração e revisão
+        // Invalida a conferência anterior de todas as competências abertas afetadas (inclusive virada de mês/ano)
         $empId = $event->employee_id ?? $event->employment_id;
-        if ($empId && ! ClosedPeriod::isClosed($event->effective_at->year, $event->effective_at->month)) {
-            MonthlyAttendanceReview::where('employee_id', $empId)
-                ->where('year', $event->effective_at->year)
-                ->where('month', $event->effective_at->month)
-                ->update([
-                    'fingerprint' => null,
-                    'has_unresolved_occurrences' => true,
-                ]);
+        if ($empId) {
+            foreach ($affectedCompetences as $competence) {
+                $reviewIds = MonthlyAttendanceReview::where('employee_id', $empId)
+                    ->where('year', $competence['year'])
+                    ->where('month', $competence['month'])
+                    ->pluck('id');
+                if ($reviewIds->isNotEmpty()) {
+                    MonthlyAttendanceReview::whereIn('id', $reviewIds)
+                        ->update([
+                            'fingerprint' => null,
+                            'has_unresolved_occurrences' => true,
+                        ]);
+                }
+            }
         }
 
         Log::info('treatment.approved', [

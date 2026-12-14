@@ -143,7 +143,18 @@ class ShiftAssignment extends Model
         return $this->isWorkShift()
             && ! in_array($this->shift_type, [ShiftType::OffDay, ShiftType::OnCall], true)
             && $this->end_at_local->gt($this->start_at_local->copy()->startOfDay()->addDay())
-            && ($this->shift_type === ShiftType::Shift24x72 || $this->workSchedule?->modality === WorkScheduleModality::TwentyFourBySeventyTwo);
+            && ($this->effectiveShiftType() === ShiftType::Shift24x72 || $this->workSchedule?->modality === WorkScheduleModality::TwentyFourBySeventyTwo);
+    }
+
+    public function isOvernight12x36(): bool
+    {
+        return $this->isWorkShift()
+            && ! in_array($this->shift_type, [ShiftType::OffDay, ShiftType::OnCall], true)
+            && $this->end_at_local->gt($this->start_at_local->copy()->startOfDay()->addDay())
+            && ($this->effectiveShiftType() === ShiftType::Shift12x36 || in_array($this->workSchedule?->modality, [
+                WorkScheduleModality::TwelveByThirtySix,
+                WorkScheduleModality::FlexibleTwelveByThirtySix,
+            ], true));
     }
 
     /**

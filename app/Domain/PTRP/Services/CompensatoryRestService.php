@@ -16,6 +16,7 @@ use App\Models\TimeBankTransaction;
 use App\Models\User;
 use App\Models\WorkTimeSettlement;
 use App\Models\WorkTimeSettlementPolicy;
+use Carbon\Carbon;
 use Carbon\CarbonImmutable;
 use DomainException;
 
@@ -83,6 +84,12 @@ final class CompensatoryRestService
                 'available_credit' => 0,
                 'expired' => false,
             ];
+        }
+
+        // Ordem canônica: TimeBankAccount (X) antes de WorkTimeSettlement (X)
+        if ($lock) {
+            $account = TimeBankAccount::getOrCreateForEmployee($employee);
+            TimeBankAccount::where('id', $account->id)->lockForUpdate()->first();
         }
 
         $query = WorkTimeSettlement::with(['settlementPolicy', 'discharge'])
@@ -168,11 +175,6 @@ final class CompensatoryRestService
         if ($expired) {
             $warnings[] = 'compensatory_expired';
             $error ??= 'Crédito compensatório expirado ou fora da vigência normativa permitida.';
-        }
-
-        if ($lock && ($settlement->origin_type === SettlementOriginType::TimeBankBalance || $this->shouldDischargeFromTimeBank($settlement, $policy))) {
-            $account = TimeBankAccount::getOrCreateForEmployee($employee);
-            TimeBankAccount::where('id', $account->id)->lockForUpdate()->first();
         }
 
         $available = $this->settlementService->resolveAuthoritativeAvailableMinutes(
@@ -322,8 +324,9 @@ final class CompensatoryRestService
     /**
      * Estorna atomicamente a quitação e restitui o lançamento comprovado no banco de horas
      * quando uma folga compensatória aprovada é revogada em competência aberta.
+     * Não reativa automaticamente créditos já expirados na data da revogação.
      *
-     * @return array{settlement_id: string, reversal_id: ?string, restored_time_bank: bool}
+     * @return array{settlement_id: string, reversal_id: ?string, restored_time_bank: bool, credit_expired: bool}
      */
     public function reverseOnRevocation(
         EmployeeOccurrence $record,
@@ -334,7 +337,11 @@ final class CompensatoryRestService
             throw new DomainException('Ocorrência compensatória sem referência de destinação para estorno.');
         }
 
-        $settlement = WorkTimeSettlement::where('id', $record->work_time_settlement_id)
+        // Ordem canônica: TimeBankAccount (X) antes de WorkTimeSettlement (X)
+        TimeBankAccount::where('employee_id', $record->employee_id)->lockForUpdate()->first();
+
+        $settlement = WorkTimeSettlement::with(['settlementPolicy', 'employee'])
+            ->where('id', $record->work_time_settlement_id)
             ->where('employee_id', $record->employee_id)
             ->lockForUpdate()
             ->firstOrFail();
@@ -344,26 +351,48 @@ final class CompensatoryRestService
                 'settlement_id' => $settlement->id,
                 'reversal_id' => null,
                 'restored_time_bank' => false,
+                'credit_expired' => false,
             ];
         }
 
-        $wasDebited = TimeBankTransaction::where('source_type', WorkTimeSettlement::class)
+        $debitTx = TimeBankTransaction::where('source_type', WorkTimeSettlement::class)
             ->where('source_id', (string) $settlement->id)
             ->where('minutes', '<', 0)
-            ->exists();
+            ->orderBy('id', 'desc')
+            ->first();
+        $wasDebited = $debitTx !== null;
+
+        $todayStr = Carbon::today()->toDateString();
+        $policy = $settlement->settlementPolicy
+            ?? $this->settlementService->resolvePolicy($settlement->employee, CarbonImmutable::parse($todayStr, 'UTC'));
+        $creditExpired = $this->isExpired($settlement, $policy, $todayStr);
+        $shouldRestoreTimeBank = $wasDebited && ! $creditExpired;
+
+        $accountingRefDate = $debitTx?->reference_date?->copy()
+            ?? Carbon::parse($record->start_date);
+
+        $extraMetadata = $creditExpired
+            ? [
+                'credit_expired_at_revocation' => true,
+                'time_bank_restoration_blocked_reason' => 'Crédito expirado na data da revogação — sem reativação automática.',
+            ]
+            : [];
 
         $reversal = $this->settlementManager->reverseSettlement(
             settlement: $settlement,
             actor: $actor,
             justification: sprintf('Revogação da folga compensatória %s: %s', $record->id, $motivation),
             documentReference: 'ESTORNO-OCC-'.$record->id,
-            reverseTimeBank: $wasDebited,
+            reverseTimeBank: $shouldRestoreTimeBank,
+            timeBankReferenceDate: $shouldRestoreTimeBank ? $accountingRefDate : null,
+            extraMetadata: $extraMetadata,
         );
 
         return [
             'settlement_id' => $settlement->id,
             'reversal_id' => $reversal->id,
-            'restored_time_bank' => $wasDebited,
+            'restored_time_bank' => $shouldRestoreTimeBank,
+            'credit_expired' => $creditExpired,
         ];
     }
 }

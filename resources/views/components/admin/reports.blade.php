@@ -29,6 +29,8 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
     #[Locked]
     public bool $reportRequested = false;
 
+    public ?string $openScopeBlockedMessage = null;
+
     protected ?array $reportData = null;
 
     // Paginação da listagem (totais gerais sempre preservados)
@@ -55,6 +57,17 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 
     public function generateReport(): void
     {
+        $assessment = app(MonthlyAttendanceReportService::class)
+            ->assessOpenConsolidationScope($this->year, $this->month, Auth::user(), $this->reportFilters());
+
+        if ($assessment['blocked']) {
+            $this->reportRequested = false;
+            $this->openScopeBlockedMessage = $assessment['message'];
+
+            return;
+        }
+
+        $this->openScopeBlockedMessage = null;
         $this->reportRequested = true;
         $this->page = 1;
     }
@@ -63,6 +76,7 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
     {
         $this->page = 1;
         $this->reportRequested = false;
+        $this->openScopeBlockedMessage = null;
     }
 
     public function updated(string $property): void
@@ -140,6 +154,22 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
             // Se logId não foi informado, registra emissão atual e despacha
             $service = app(MonthlyAttendanceReportService::class);
 
+            if ($this->selectedLogId === null) {
+                $assessment = $service->assessOpenConsolidationScope($this->year, $this->month, $user, $this->reportFilters());
+                if ($assessment['blocked']) {
+                    $this->showDispatchModal = false;
+                    $this->openScopeBlockedMessage = $assessment['message'];
+                    $this->dispatch('app-modal-alert', [
+                        'type' => 'warning',
+                        'title' => 'Recorte aberto muito denso',
+                        'message' => (string) $assessment['message'],
+                        'buttonText' => 'Entendi',
+                    ]);
+
+                    return;
+                }
+            }
+
             $log = $this->selectedLogId
                 ? MonthlyAttendanceReportLog::findOrFail($this->selectedLogId)
                 : $service->logReport($this->year, $this->month, $user, 'view', $this->getReportData(), $this->reportFilters());
@@ -202,8 +232,13 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
 <div class="space-y-6">
     @php
         $user = Auth::user();
-        $reportData = $reportRequested && ! $showDispatchModal ? $this->getReportData() : null;
-        $isClosed = $reportData['is_closed'] ?? ClosedPeriod::isClosed($year, $month);
+        $isClosed = ClosedPeriod::isClosed($year, $month);
+        $openScopeGuard = $isClosed
+            ? ['blocked' => false, 'message' => null]
+            : app(MonthlyAttendanceReportService::class)->assessOpenConsolidationScope($year, $month, $user, $this->reportFilters());
+        $isOpenScopeBlocked = (bool) ($openScopeGuard['blocked'] ?? false);
+        $reportData = $reportRequested && ! $showDispatchModal && ! $isOpenScopeBlocked ? $this->getReportData() : null;
+        $isClosed = $reportData['is_closed'] ?? $isClosed;
 
         // Carregar estabelecimentos e setores conforme permissão
         $establishments = Establishment::orderBy('name')->get();
@@ -294,29 +329,55 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
                 </div>
 
                 <!-- Exportar CSV UTF-8 -->
-                <a
-                    href="{{ route('admin.reports.csv', $downloadParams) }}"
-                    class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 shadow-2xs transition min-h-[44px]"
-                    title="Download do arquivo CSV estruturado em UTF-8"
-                >
-                    <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                    </svg>
-                    Exportar CSV
-                </a>
+                @if ($isOpenScopeBlocked)
+                    <span
+                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-gray-400 bg-gray-100 dark:bg-gray-700/60 dark:text-gray-400 border border-gray-200 dark:border-gray-600 min-h-[44px] cursor-not-allowed"
+                        title="{{ $openScopeGuard['message'] }}"
+                        aria-disabled="true"
+                    >
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                        </svg>
+                        Exportar CSV
+                    </span>
+                @else
+                    <a
+                        href="{{ route('admin.reports.csv', $downloadParams) }}"
+                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 shadow-2xs transition min-h-[44px]"
+                        title="Download do arquivo CSV estruturado em UTF-8"
+                    >
+                        <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                        </svg>
+                        Exportar CSV
+                    </a>
+                @endif
 
                 <!-- Imprimir / Salvar PDF -->
-                <a
-                    href="{{ route('admin.reports.pdf', $downloadParams) }}"
-                    target="_blank"
-                    class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 shadow-2xs transition min-h-[44px]"
-                    title="Visualizar documento formatado para impressão ou PDF"
-                >
-                    <svg class="w-4 h-4 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
-                    </svg>
-                    Imprimir / PDF
-                </a>
+                @if ($isOpenScopeBlocked)
+                    <span
+                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-gray-400 bg-gray-100 dark:bg-gray-700/60 dark:text-gray-400 border border-gray-200 dark:border-gray-600 min-h-[44px] cursor-not-allowed"
+                        title="{{ $openScopeGuard['message'] }}"
+                        aria-disabled="true"
+                    >
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                        </svg>
+                        Imprimir / PDF
+                    </span>
+                @else
+                    <a
+                        href="{{ route('admin.reports.pdf', $downloadParams) }}"
+                        target="_blank"
+                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 shadow-2xs transition min-h-[44px]"
+                        title="Visualizar documento formatado para impressão ou PDF"
+                    >
+                        <svg class="w-4 h-4 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                        </svg>
+                        Imprimir / PDF
+                    </a>
+                @endif
 
                 <!-- Atalho para Conferência Mensal -->
                 <a
@@ -346,7 +407,25 @@ new #[Layout('layouts.app')] #[Title('Relatório Mensal Consolidado de Frequênc
         </div>
 
         <!-- Aviso Único de Situação da Competência (Sem repetição provisória) -->
-        @if (! $reportData)
+        @if ($isOpenScopeBlocked || $openScopeBlockedMessage)
+            <div class="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs" role="alert">
+                <div class="flex items-start gap-2.5">
+                    <svg class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                    </svg>
+                    <div>
+                        <strong class="font-bold">Emissão por setor recomendada (competência em aberto):</strong>
+                        <span class="text-amber-800 dark:text-amber-300 ml-1">{{ $openScopeBlockedMessage ?? $openScopeGuard['message'] }}</span>
+                    </div>
+                </div>
+                <div class="shrink-0 text-right">
+                    <a href="{{ route('admin.monthly-review', ['year' => $year, 'month' => $month]) }}" class="inline-flex items-center gap-1 font-bold text-indigo-700 dark:text-indigo-300 underline text-[11px]">
+                        Conferir e Fechar
+                        <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
+                    </a>
+                </div>
+            </div>
+        @elseif (! $reportData)
             <p class="text-sm text-gray-600 dark:text-gray-300">{{ $isClosed ? 'Competência fechada' : 'Competência aberta' }}</p>
         @elseif ($isClosed)
             <div class="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 rounded-xl p-3 text-xs text-emerald-900 dark:text-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs">

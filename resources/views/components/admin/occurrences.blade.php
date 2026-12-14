@@ -647,7 +647,11 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
             : [];
 
         $compensatoryCredits = ($this->showFormModal && $this->formSubtype === 'compensatory_rest' && $this->selectedEmployeeId)
-            ? $queryService->eligibleCompensatoryCredits($actor, $this->selectedEmployeeId)
+            ? $queryService->eligibleCompensatoryCredits(
+                $actor,
+                $this->selectedEmployeeId,
+                $this->formMode === 'edit' ? $this->editingId : null
+            )
             : [];
 
         return [
@@ -937,7 +941,8 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
 
     {{-- Drawer único: Nova ocorrência / Edição de pendência / Substituição --}}
     @if($showFormModal)
-        <div class="fixed inset-0 z-50 flex justify-end bg-gray-900/60" role="dialog" aria-modal="true" aria-labelledby="occ-form-title">
+        <div wire:key="occ-form-{{ $formMode }}-{{ $editingId ?: ($replacesId ?: 'new') }}-{{ $commandKey }}"
+             class="fixed inset-0 z-50 flex justify-end bg-gray-900/60" role="dialog" aria-modal="true" aria-labelledby="occ-form-title">
             <div class="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl">
                 <div class="flex items-center justify-between border-b border-gray-200 px-5 py-4">
                     <div>
@@ -1067,7 +1072,7 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
                                     class="mt-1 w-full min-h-[40px] rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-indigo-500 focus:ring-indigo-500">
                                 <option value="">Selecione um crédito aprovado...</option>
                                 @foreach($compensatoryCredits as $credit)
-                                    <option value="{{ $credit['id'] }}">
+                                    <option wire:key="comp-credit-{{ $credit['id'] }}" value="{{ $credit['id'] }}">
                                         {{ $credit['formatted_minutes'] }} · Comp. {{ $credit['reference_period'] }} ({{ $credit['operation_date'] }} — {{ $credit['origin_label'] }})
                                     </option>
                                 @endforeach
@@ -1111,7 +1116,8 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
                     @endif
 
                     {{-- 5. Configurações avançadas recolhidas por padrão --}}
-                    <div x-data="{ open: {{ $formAct !== '' ? 'true' : 'false' }} }" class="rounded-lg border border-gray-200">
+                    <div wire:key="occ-adv-{{ $formMode }}-{{ $editingId ?: ($replacesId ?: 'new') }}-{{ $commandKey }}"
+                         x-data="{ open: {{ $formAct !== '' ? 'true' : 'false' }} }" class="rounded-lg border border-gray-200">
                         <button type="button" @click="open = !open"
                                 class="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer">
                             <span>Configurações avançadas (ato administrativo / portaria)</span>
@@ -1217,7 +1223,8 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
 
     {{-- Drawer único: Detalhes, histórico auditável, acesso protegido (LGPD) e transições inline --}}
     @if($showDetailModal && $detailData)
-        <div class="fixed inset-0 z-50 flex justify-end bg-gray-900/60" role="dialog" aria-modal="true" aria-labelledby="occ-detail-title">
+        <div wire:key="occ-detail-{{ $detailData['id'] }}-v{{ $detailData['version'] }}"
+             class="fixed inset-0 z-50 flex justify-end bg-gray-900/60" role="dialog" aria-modal="true" aria-labelledby="occ-detail-title">
             <div class="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl">
                 <div class="flex items-center justify-between border-b border-gray-200 px-5 py-4">
                     <div class="min-w-0">
@@ -1274,7 +1281,8 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
                     @endif
 
                     {{-- Conteúdo protegido sob demanda via HTTP (LGPD: nunca carregado no estado Livewire) --}}
-                    <div class="rounded-lg border border-gray-200 p-3.5 text-xs space-y-2"
+                    <div wire:key="occ-protected-{{ $detailData['id'] }}-v{{ $detailData['version'] }}"
+                         class="rounded-lg border border-gray-200 p-3.5 text-xs space-y-2"
                          x-data="{
                              loaded: false,
                              loading: false,
@@ -1364,7 +1372,7 @@ new #[Layout('layouts.app')] #[Title('Ocorrências Administrativas')] class exte
                         <h3 class="text-xs font-bold uppercase tracking-wide text-gray-500">Histórico auditável</h3>
                         <ol class="divide-y divide-gray-100 rounded-lg border border-gray-200 bg-white text-xs">
                             @foreach($detailData['history'] as $rev)
-                                <li wire:key="rev-{{ $rev['version'] }}" class="flex items-center justify-between gap-2 px-3 py-2">
+                                <li wire:key="rev-{{ $detailData['id'] }}-{{ $rev['version'] }}" class="flex items-center justify-between gap-2 px-3 py-2">
                                     <div>
                                         <span class="font-semibold text-gray-900">v{{ $rev['version'] }} · {{ $rev['action_label'] }}</span>
                                         <span class="text-gray-500"> por {{ $rev['actor_name'] }}</span>

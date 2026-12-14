@@ -52,9 +52,12 @@ class ScheduleManagementTest extends TestCase
 
     protected User $managerA;
 
+    protected int $employeeSequence = 0;
+
     protected function setUp(): void
     {
         parent::setUp();
+        $this->employeeSequence = 0;
         CurrentCompany::clear();
 
         $this->company = Company::create([
@@ -102,9 +105,11 @@ class ScheduleManagementTest extends TestCase
 
     protected function createEmployee(string $name, Sector $sector, LegalRegime $regime = LegalRegime::CLT): Employee
     {
+        $seq = ++$this->employeeSequence;
+
         $user = User::create([
             'name' => $name,
-            'email' => Str::slug($name).rand(100, 999).'@escalas.local',
+            'email' => sprintf('%s-%04d@escalas.local', Str::slug($name), $seq),
             'password' => 'secret123',
             'role' => UserRole::Employee,
         ]);
@@ -112,8 +117,8 @@ class ScheduleManagementTest extends TestCase
         return Employee::create([
             'user_id' => $user->id,
             'sector_id' => $sector->id,
-            'registration_number' => 'MAT-'.rand(10000, 99999),
-            'cpf' => sprintf('%011d', rand(10000000000, 99999999999)),
+            'registration_number' => sprintf('MAT-%05d', $seq),
+            'cpf' => sprintf('%011d', 10000000000 + $seq),
             'job_title' => 'Servidor',
             'legal_regime' => $regime,
         ]);

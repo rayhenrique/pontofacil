@@ -13,6 +13,7 @@ use App\Domain\Settlement\Enums\WorkTimeSettlementStatus;
 use App\Domain\Settlement\Enums\WorkTimeSettlementType;
 use App\Domain\Settlement\Services\WorkTimeSettlementManager;
 use App\Domain\Settlement\Services\WorkTimeSettlementService;
+use App\Domain\WorkSchedule\Services\ShiftMidnightService;
 use App\Models\CalendarEvent;
 use App\Models\ClosedPeriod;
 use App\Models\ClosedPeriodEmployeeSnapshot;
@@ -67,7 +68,7 @@ class CloseMonthlyPeriodAction
         return DB::transaction(function () use ($year, $month, $closedBy, $notes, $periodStart, $periodEnd) {
             // Trava exclusiva na empresa serializa fechamento com escritas concorrentes
             // (calendário, ocorrências e tratamentos) mesmo sem linha prévia da competência.
-            Company::query()->lockForUpdate()->first(['id']);
+            Company::query()->orderBy('id')->lockForUpdate()->first();
 
             $lockedPeriod = ClosedPeriod::where('year', $year)
                 ->where('month', $month)
@@ -95,6 +96,14 @@ class CloseMonthlyPeriodAction
                     $month,
                     $year,
                     $pendingTreatmentsCount
+                ));
+            }
+
+            if (app(ShiftMidnightService::class)->hasPendingBoundaryTreatmentForPeriod($year, $month)) {
+                throw new \DomainException(sprintf(
+                    'Não é possível fechar a competência %02d/%04d: existem solicitações de tratamento pendentes na virada de competência vinculadas a plantão noturno iniciado neste mês.',
+                    $month,
+                    $year
                 ));
             }
 
@@ -169,8 +178,10 @@ class CloseMonthlyPeriodAction
                 ]);
             }
 
-            // 2. Apurar e Congelar os dados de cada trabalhador
-            $employees = Employee::with(['user', 'sector.establishment.company', 'workSchedule'])->get();
+            // 2. Apurar e Congelar os dados de cada trabalhador (ordem determinística por employee.id ASC)
+            $employees = Employee::with(['user', 'sector.establishment.company', 'workSchedule'])
+                ->orderBy('id', 'asc')
+                ->get();
 
             $batch = app(MonthlyJourneyBatchService::class)->forCompetence($employees, $year, $month);
             $privacy = app(TreatmentPrivacyService::class);
@@ -329,7 +340,8 @@ class CloseMonthlyPeriodAction
                     $balanceBefore = $account->balanceUntil($periodStart->copy()->subSecond());
                     $balanceAtClosing = $account->balanceUntil($periodEnd);
 
-                    // 1. Localizar ou associar destinações já existentes da competência (com bloqueio pessimista)
+                    // 1. Localizar ou associar destinações já existentes da competência (ordem canônica: Employee -> TimeBankAccount -> WorkTimeSettlement)
+                    Employee::whereKey($employee->id)->lockForUpdate()->first(['id']);
                     TimeBankAccount::where('id', $account->id)->lockForUpdate()->first();
                     $existingSettlements = WorkTimeSettlement::where('employee_id', $employee->id)
                         ->where('reference_period', $referencePeriod)
@@ -337,6 +349,7 @@ class CloseMonthlyPeriodAction
                             WorkTimeSettlementStatus::Cancelled,
                             WorkTimeSettlementStatus::Reversed,
                         ])
+                        ->orderBy('id', 'asc')
                         ->lockForUpdate()
                         ->get();
 
@@ -358,8 +371,11 @@ class CloseMonthlyPeriodAction
                             // Preserva o saldo do trabalhador: não zera no banco sem quitação fática comprovada
                             $resetApplied = 0;
 
-                            $hasExistingSettlement = $existingSettlements->contains(fn ($s) => $s->reference_period === $referencePeriod);
+                            $hasExistingSettlement = $existingSettlements->contains(
+                                fn ($s) => $s->reference_period === $referencePeriod && $s->reversal_of_id === null
+                            );
                             if (! $hasExistingSettlement) {
+                                $versionSuffix = $snapshotVersion > 1 ? sprintf('-V%d', $snapshotVersion) : '';
                                 $settlementManager->createSettlement([
                                     'employee_id' => $employee->id,
                                     'closed_period_id' => $closedPeriod->id,
@@ -371,14 +387,16 @@ class CloseMonthlyPeriodAction
                                     'origin_type' => SettlementOriginType::MonthlyClosingBalance,
                                     'operation_date' => $periodEnd->toDateString(),
                                     'justification' => sprintf('Fechamento de competência %02d/%04d. Saldo de %s preservado como pendente de destinação.', $month, $year, TimeBankAccount::formatMinutes($balanceAtClosing)),
-                                    'idempotency_key' => sprintf('CLOSING-PENDING-%d-%04d-%02d', $employee->id, $year, $month),
+                                    'idempotency_key' => sprintf('CLOSING-PENDING-%d-%04d-%02d%s', $employee->id, $year, $month, $versionSuffix),
                                 ], $closedBy);
                             }
                         }
                     } elseif ($settlementPolicy->modality === SettlementModality::CumulativeBank) {
                         if ($balanceAtClosing !== 0) {
                             // Saldo transportado no banco de horas registrado como settlement de transporte (sem criar quitação documental fictícia)
-                            $hasCarryOver = $existingSettlements->contains(fn ($s) => $s->settlement_type === WorkTimeSettlementType::CarryOver);
+                            $hasCarryOver = $existingSettlements->contains(
+                                fn ($s) => $s->settlement_type === WorkTimeSettlementType::CarryOver && $s->reversal_of_id === null
+                            );
                             if (! $hasCarryOver) {
                                 $nonCarryOver = $existingSettlements
                                     ->where('settlement_type', '!=', WorkTimeSettlementType::CarryOver)
@@ -401,6 +419,7 @@ class CloseMonthlyPeriodAction
                                     : min(0, $balanceAtClosing - min(0, $alreadyDestinedMinutes));
 
                                 if ($remainingToCarryOver !== 0) {
+                                    $versionSuffix = $snapshotVersion > 1 ? sprintf('-V%d', $snapshotVersion) : '';
                                     $settlementManager->createSettlement([
                                         'employee_id' => $employee->id,
                                         'closed_period_id' => $closedPeriod->id,
@@ -412,29 +431,35 @@ class CloseMonthlyPeriodAction
                                         'origin_type' => SettlementOriginType::MonthlyClosingBalance,
                                         'operation_date' => $periodEnd->toDateString(),
                                         'execution_date' => $periodEnd->toDateString(),
-                                        'document_reference' => sprintf('TRANSPORTE-%04d-%02d', $year, $month),
+                                        'document_reference' => sprintf('TRANSPORTE-%04d-%02d%s', $year, $month, $versionSuffix),
                                         'justification' => sprintf('Saldo transportado no banco de horas para a competência seguinte (%s)', TimeBankAccount::formatMinutes($remainingToCarryOver)),
-                                        'idempotency_key' => sprintf('CARRYOVER-%d-%04d-%02d', $employee->id, $year, $month),
+                                        'idempotency_key' => sprintf('CARRYOVER-%d-%04d-%02d%s', $employee->id, $year, $month, $versionSuffix),
                                     ], $closedBy);
                                 }
                             }
                         }
                     } elseif ($settlementPolicy->modality === SettlementModality::MonthlyCompensation) {
                         if ($balanceAtClosing !== 0) {
-                            // Compensação restrita à competência: saldo residual fica registrado como Pendente de destinação de compensação
-                            $settlementManager->createSettlement([
-                                'employee_id' => $employee->id,
-                                'closed_period_id' => $closedPeriod->id,
-                                'settlement_policy_id' => $settlementPolicy->id,
-                                'reference_period' => $referencePeriod,
-                                'minutes' => $balanceAtClosing,
-                                'settlement_type' => $balanceAtClosing > 0 ? WorkTimeSettlementType::OtherPolicyDestination : WorkTimeSettlementType::DeficitCompensation,
-                                'status' => WorkTimeSettlementStatus::Pending,
-                                'origin_type' => SettlementOriginType::MonthlyClosingBalance,
-                                'operation_date' => $periodEnd->toDateString(),
-                                'justification' => sprintf('Saldo residual da compensação mensal na competência %02d/%04d pendente de destinação.', $month, $year),
-                                'idempotency_key' => sprintf('MONTHLY-COMP-PENDING-%d-%04d-%02d', $employee->id, $year, $month),
-                            ], $closedBy);
+                            $hasMonthlyPending = $existingSettlements->contains(
+                                fn ($s) => $s->origin_type === SettlementOriginType::MonthlyClosingBalance && $s->reversal_of_id === null
+                            );
+                            if (! $hasMonthlyPending) {
+                                // Compensação restrita à competência: saldo residual fica registrado como Pendente de destinação de compensação
+                                $versionSuffix = $snapshotVersion > 1 ? sprintf('-V%d', $snapshotVersion) : '';
+                                $settlementManager->createSettlement([
+                                    'employee_id' => $employee->id,
+                                    'closed_period_id' => $closedPeriod->id,
+                                    'settlement_policy_id' => $settlementPolicy->id,
+                                    'reference_period' => $referencePeriod,
+                                    'minutes' => $balanceAtClosing,
+                                    'settlement_type' => $balanceAtClosing > 0 ? WorkTimeSettlementType::OtherPolicyDestination : WorkTimeSettlementType::DeficitCompensation,
+                                    'status' => WorkTimeSettlementStatus::Pending,
+                                    'origin_type' => SettlementOriginType::MonthlyClosingBalance,
+                                    'operation_date' => $periodEnd->toDateString(),
+                                    'justification' => sprintf('Saldo residual da compensação mensal na competência %02d/%04d pendente de destinação.', $month, $year),
+                                    'idempotency_key' => sprintf('MONTHLY-COMP-PENDING-%d-%04d-%02d%s', $employee->id, $year, $month, $versionSuffix),
+                                ], $closedBy);
+                            }
                         }
                     }
 

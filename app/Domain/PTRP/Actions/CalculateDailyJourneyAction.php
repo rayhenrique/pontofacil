@@ -268,14 +268,20 @@ class CalculateDailyJourneyAction
             if ($authorizedPrevShifts->count() > 1) {
                 $treatmentNotes[] = 'Alerta: múltiplos plantões autorizados com virada de meia-noite detectados na véspera — pendência para conferência do RH.';
                 $prevShift = null;
-            } elseif ($prevShifts->count() === 1 && $prevShifts->first()->isOvernight24x72()) {
+            } elseif ($prevShifts->count() === 1 && ($prevShifts->first()->isOvernight24x72() || $prevShifts->first()->isOvernight12x36())) {
                 $prevShift = $prevShifts->first();
             } else {
                 $prevShift = $authorizedPrevShifts->first();
             }
         }
 
-        $isPrevShiftMidnight = $prevShift && $this->shiftMidnightService->isAuthorizedCrossMidnightShift($prevShift, $employee);
+        $usePrefetchedRuleProfile = $prefetch !== null && $prefetch->ruleProfileResolved;
+        $isPrevShiftMidnight = $prevShift && $this->shiftMidnightService->isAuthorizedCrossMidnightShift(
+            $prevShift,
+            $employee,
+            $prefetch?->prevDayRuleProfile,
+            $usePrefetchedRuleProfile,
+        );
         $prevScheduleEnd = null;
         if (! $isPrevShiftMidnight && $prevShift === null) {
             $prevSchedule = ($prefetch !== null && $prefetch->neighborsResolved)
@@ -485,24 +491,36 @@ class CalculateDailyJourneyAction
             if ($classifiedTurn === FlexibleShiftService::TURN_DAY) {
                 $identifiedShiftTurnLabel = 'Diurno';
                 $treatmentNotes[] = 'Turno identificado: Diurno (07:00 às 19:00).';
-                if ($shift && ! $prefetch?->readOnly) {
-                    $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_DAY, $localDay, $workSchedule);
-                    $shift->refresh();
+                if ($shift) {
+                    if ($prefetch?->readOnly) {
+                        $shift = $flexService->applyTurnInMemory($shift, FlexibleShiftService::TURN_DAY, $localDay, $workSchedule);
+                    } else {
+                        $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_DAY, $localDay, $workSchedule);
+                        $shift->refresh();
+                    }
                     $scheduledMinutes = 720 - $shift->break_minutes;
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_NIGHT) {
                 $identifiedShiftTurnLabel = 'Noturno';
                 $treatmentNotes[] = 'Turno identificado: Noturno (19:00 às 07:00 do dia seguinte).';
-                if ($shift && ! $prefetch?->readOnly) {
-                    $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_NIGHT, $localDay, $workSchedule);
-                    $shift->refresh();
+                if ($shift) {
+                    if ($prefetch?->readOnly) {
+                        $shift = $flexService->applyTurnInMemory($shift, FlexibleShiftService::TURN_NIGHT, $localDay, $workSchedule);
+                    } else {
+                        $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_NIGHT, $localDay, $workSchedule);
+                        $shift->refresh();
+                    }
                     $scheduledMinutes = 720 - $shift->break_minutes;
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_PENDING) {
                 $identifiedShiftTurnLabel = 'Pendente de Classificação';
                 $treatmentNotes[] = 'Plantonista Flexível: marcações fora das janelas de referência de turno — jornada pendente de classificação para conferência administrativa.';
-                if ($shift && ! $prefetch?->readOnly) {
-                    $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_PENDING, $localDay, $workSchedule);
+                if ($shift) {
+                    if ($prefetch?->readOnly) {
+                        $shift = $flexService->applyTurnInMemory($shift, FlexibleShiftService::TURN_PENDING, $localDay, $workSchedule);
+                    } else {
+                        $flexService->syncTurnToShift($shift, FlexibleShiftService::TURN_PENDING, $localDay, $workSchedule);
+                    }
                 }
             } elseif ($classifiedTurn === FlexibleShiftService::TURN_UNDEFINED) {
                 $identifiedShiftTurnLabel = 'A Definir';
@@ -523,7 +541,12 @@ class CalculateDailyJourneyAction
             }
         }
 
-        $isCurrentShiftMidnight = $this->shiftMidnightService->isAuthorizedCrossMidnightShift($shift, $employee);
+        $isCurrentShiftMidnight = $this->shiftMidnightService->isAuthorizedCrossMidnightShift(
+            $shift,
+            $employee,
+            $prefetch?->ruleProfile,
+            $usePrefetchedRuleProfile,
+        );
         $currentScheduleEnd = null;
         if (! $isCurrentShiftMidnight && $shift === null && $workSchedule && $isScheduleAuthorized) {
             foreach ($expectedPeriods as $period) {
@@ -541,6 +564,9 @@ class CalculateDailyJourneyAction
         if (! $isCurrentShiftMidnight && $shift?->isOvernight24x72()) {
             $currentScheduleEnd = $shift->end_at_local;
             $reviewReason = 'Plantão 24x72 sem autorização normativa. Solicite conferência.';
+        } elseif (! $isCurrentShiftMidnight && $shift?->isOvernight12x36()) {
+            $currentScheduleEnd = $shift->end_at_local;
+            $reviewReason = 'Plantão 12x36 sem autorização normativa. Solicite conferência.';
         } elseif ($shift === null && $dayEffectiveCount > 0 && ($is12x36 || $workSchedule?->modality === WorkScheduleModality::TwentyFourBySeventyTwo)) {
             $reviewReason = 'Trabalho registrado sem plantão ativo. Solicite conferência.';
         }
@@ -1411,7 +1437,11 @@ class CalculateDailyJourneyAction
             identifiedShiftTurn: $identifiedShiftTurn,
             identifiedShiftTurnLabel: $identifiedShiftTurnLabel,
             reviewReason: $reviewReason,
-            previewIntervals: $prefetch?->readOnly ? $workedIntervals : [],
+            previewIntervals: $prefetch?->readOnly ? $localWorkedIntervals : [],
+            previewExpectedIntervals: $prefetch?->readOnly ? $expectedWorkIntervals : [],
+            previewShiftSpan: $prefetch?->readOnly ? $shiftSpan : null,
+            previewShiftBreakMinutes: $prefetch?->readOnly && $hasActiveWorkingShift ? (int) $shift->break_minutes : 0,
+            previewTimezone: $prefetch?->readOnly ? $tz : null,
         );
     }
 
@@ -1467,39 +1497,41 @@ class CalculateDailyJourneyAction
             return $intervals;
         }
 
-        $dominantEvent = $calendarDay->appliedEvents[0];
-        $behavior = $dominantEvent->work_behavior;
+        $sameDayEvents = array_values(array_filter(
+            $calendarDay->appliedEvents,
+            fn ($event) => $event->event_date->format('Y-m-d') === $dateStr
+        ));
+        $nextDayEvents = array_values(array_filter(
+            $calendarDay->appliedEvents,
+            fn ($event) => $event->event_date->format('Y-m-d') > $dateStr
+        ));
 
-        if ($behavior->suspendsWork()) {
-            if ($dominantEvent->all_day) {
-                return [];
-            }
-            if ($calendarDay->specialStart && $calendarDay->specialEnd) {
-                $cutStart = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialStart.':00', $timezone);
-                $cutEnd = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialEnd.':00', $timezone);
-                if ($cutEnd->gt($cutStart)) {
-                    $remaining = [];
-                    foreach ($intervals as $interval) {
-                        if (! $interval->overlaps($cutStart, $cutEnd)) {
-                            $remaining[] = $interval;
+        if ($sameDayEvents !== []) {
+            $dominantEvent = $sameDayEvents[0];
+            $behavior = $dominantEvent->work_behavior;
 
-                            continue;
-                        }
-                        if ($interval->start->lt($cutStart)) {
-                            $remaining[] = new WorkInterval($interval->start, $cutStart, 'expected');
-                        }
-                        if ($interval->end->gt($cutEnd)) {
-                            $remaining[] = new WorkInterval($cutEnd, $interval->end, 'expected');
-                        }
-                    }
-
-                    return $remaining;
+            if ($behavior->suspendsWork()) {
+                if ($dominantEvent->all_day) {
+                    return [];
                 }
-            }
-        } elseif ($behavior === WorkBehavior::ReducedWorkday && ! $dominantEvent->all_day && $calendarDay->specialStart && $calendarDay->specialEnd) {
-            $winStart = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialStart.':00', $timezone);
-            $winEnd = CarbonImmutable::parse($dateStr.' '.$calendarDay->specialEnd.':00', $timezone);
-            if ($winEnd->gt($winStart)) {
+                if ($dominantEvent->starts_at && $dominantEvent->ends_at) {
+                    $sStart = substr((string) $dominantEvent->starts_at, 0, 5);
+                    $sEnd = substr((string) $dominantEvent->ends_at, 0, 5);
+                    $cutStart = CarbonImmutable::parse($dateStr.' '.$sStart.':00', $timezone);
+                    $cutEnd = CarbonImmutable::parse($dateStr.' '.$sEnd.':00', $timezone);
+                    if ($cutEnd->lte($cutStart)) {
+                        $cutEnd = $cutEnd->addDay();
+                    }
+                    $intervals = $this->subtractIntervalWindow($intervals, $cutStart, $cutEnd);
+                }
+            } elseif ($behavior === WorkBehavior::ReducedWorkday && ! $dominantEvent->all_day && $dominantEvent->starts_at && $dominantEvent->ends_at) {
+                $sStart = substr((string) $dominantEvent->starts_at, 0, 5);
+                $sEnd = substr((string) $dominantEvent->ends_at, 0, 5);
+                $winStart = CarbonImmutable::parse($dateStr.' '.$sStart.':00', $timezone);
+                $winEnd = CarbonImmutable::parse($dateStr.' '.$sEnd.':00', $timezone);
+                if ($winEnd->lte($winStart)) {
+                    $winEnd = $winEnd->addDay();
+                }
                 $clipped = [];
                 foreach ($intervals as $interval) {
                     $inter = $interval->intersection($winStart, $winEnd);
@@ -1507,11 +1539,53 @@ class CalculateDailyJourneyAction
                         $clipped[] = $inter;
                     }
                 }
+                $intervals = $clipped;
+            }
+        }
 
-                return $clipped;
+        if ($nextDayEvents !== [] && $intervals !== []) {
+            $nextDominant = $nextDayEvents[0];
+            if ($nextDominant->work_behavior->suspendsWork() && ! $nextDominant->all_day && $nextDominant->starts_at && $nextDominant->ends_at) {
+                $nextEventDateStr = $nextDominant->event_date->format('Y-m-d');
+                $sStart = substr((string) $nextDominant->starts_at, 0, 5);
+                $sEnd = substr((string) $nextDominant->ends_at, 0, 5);
+                $cutStart = CarbonImmutable::parse($nextEventDateStr.' '.$sStart.':00', $timezone);
+                $cutEnd = CarbonImmutable::parse($nextEventDateStr.' '.$sEnd.':00', $timezone);
+                if ($cutEnd->lte($cutStart)) {
+                    $cutEnd = $cutEnd->addDay();
+                }
+                $intervals = $this->subtractIntervalWindow($intervals, $cutStart, $cutEnd);
             }
         }
 
         return $intervals;
+    }
+
+    /**
+     * @param  list<WorkInterval>  $intervals
+     * @return list<WorkInterval>
+     */
+    private function subtractIntervalWindow(array $intervals, CarbonImmutable $cutStart, CarbonImmutable $cutEnd): array
+    {
+        if (! $cutEnd->gt($cutStart)) {
+            return $intervals;
+        }
+
+        $remaining = [];
+        foreach ($intervals as $interval) {
+            if (! $interval->overlaps($cutStart, $cutEnd)) {
+                $remaining[] = $interval;
+
+                continue;
+            }
+            if ($interval->start->lt($cutStart)) {
+                $remaining[] = new WorkInterval($interval->start, $cutStart, 'expected');
+            }
+            if ($interval->end->gt($cutEnd)) {
+                $remaining[] = new WorkInterval($cutEnd, $interval->end, 'expected');
+            }
+        }
+
+        return $remaining;
     }
 }

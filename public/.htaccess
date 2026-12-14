@@ -5,8 +5,8 @@
 
     RewriteEngine On
 
-    # Block direct public HTTP access to medical/treatment attachments (LGPD Art. 46)
-    RewriteRule ^storage/treatment_attachments(/.*)?$ - [F,L,NC]
+    # Block direct public HTTP access to private medical/occurrence attachments (LGPD Art. 46)
+    RewriteRule ^storage/(treatment_attachments|occurrences)(/.*)?$ - [F,L,NC]
 
     # Handle Authorization Header
     RewriteCond %{HTTP:Authorization} .

@@ -93,7 +93,10 @@ final class OccurrenceQueryService
      */
     public function paginate(User $actor, array $filters = [], int $perPage = 15): LengthAwarePaginator
     {
-        $query = $this->baseScopedQuery($actor, $filters)
+        $query = $this->baseScopedQuery($actor, $filters);
+        $hasWarningsSql = $this->hasWarningsSql($query);
+
+        $query = $query
             ->select([
                 'employee_occurrences.id',
                 'employee_occurrences.employee_id',
@@ -129,7 +132,7 @@ final class OccurrenceQueryService
                 'revisions as actor_edited' => fn (Builder $q) => $q->where('action', 'edit')->where('actor_id', $actor->id),
             ])
             ->orderByRaw("CASE WHEN employee_occurrences.status = 'pending' THEN 0 ELSE 1 END ASC")
-            ->orderByRaw("CASE WHEN employee_occurrences.warnings IS NOT NULL AND employee_occurrences.warnings != '[]' AND employee_occurrences.warnings != '' THEN 0 ELSE 1 END ASC")
+            ->orderByRaw("CASE WHEN {$hasWarningsSql} THEN 0 ELSE 1 END ASC")
             ->orderByDesc('employee_occurrences.start_date')
             ->orderByDesc('employee_occurrences.id');
 
@@ -148,10 +151,11 @@ final class OccurrenceQueryService
     public function summaryCounts(User $actor, array $filters = []): array
     {
         $scoped = $this->baseScopedQuery($actor, array_merge($filters, ['status' => 'all']));
+        $hasWarningsSql = $this->hasWarningsSql($scoped);
         $row = $scoped->selectRaw("
             COUNT(*) as total_count,
             SUM(CASE WHEN employee_occurrences.status = 'pending' THEN 1 ELSE 0 END) as pending_count,
-            SUM(CASE WHEN employee_occurrences.status IN ('pending', 'approved') AND employee_occurrences.warnings IS NOT NULL AND employee_occurrences.warnings != '[]' AND employee_occurrences.warnings != '' THEN 1 ELSE 0 END) as conflict_count,
+            SUM(CASE WHEN employee_occurrences.status IN ('pending', 'approved') AND ({$hasWarningsSql}) THEN 1 ELSE 0 END) as conflict_count,
             SUM(CASE WHEN employee_occurrences.status = 'approved' THEN 1 ELSE 0 END) as approved_count
         ")->first();
 
@@ -229,7 +233,7 @@ final class OccurrenceQueryService
      *
      * @return list<array{id:string, minutes:int, formatted_minutes:string, reference_period:string, operation_date:string, origin_label:string}>
      */
-    public function eligibleCompensatoryCredits(User $actor, int $employeeId): array
+    public function eligibleCompensatoryCredits(User $actor, int $employeeId, ?string $ignoreOccurrenceId = null): array
     {
         $this->assertStaff($actor);
         $employee = Employee::with('sector')->findOrFail($employeeId);
@@ -240,6 +244,7 @@ final class OccurrenceQueryService
         $boundIds = EmployeeOccurrence::where('employee_id', $employee->id)
             ->whereNotNull('work_time_settlement_id')
             ->whereIn('status', [TreatmentEventStatus::Pending, TreatmentEventStatus::Approved])
+            ->when($ignoreOccurrenceId !== null, fn (Builder $q) => $q->whereKeyNot($ignoreOccurrenceId))
             ->pluck('work_time_settlement_id')
             ->all();
 
@@ -395,9 +400,7 @@ final class OccurrenceQueryService
         $status = trim((string) ($filters['status'] ?? 'all'));
         if ($status === 'conflicts') {
             $query->whereIn('employee_occurrences.status', [TreatmentEventStatus::Pending, TreatmentEventStatus::Approved])
-                ->whereNotNull('employee_occurrences.warnings')
-                ->where('employee_occurrences.warnings', '!=', '[]')
-                ->where('employee_occurrences.warnings', '!=', '');
+                ->whereRaw($this->hasWarningsSql($query));
         } elseif ($status !== '' && $status !== 'all') {
             $enum = TreatmentEventStatus::tryFrom($status);
             if ($enum !== null) {
@@ -475,6 +478,14 @@ final class OccurrenceQueryService
             'can_revoke' => $isApproved && $canDecide,
             'can_replace' => $isRevoked && ! $hasReplacement,
         ];
+    }
+
+    private function hasWarningsSql(Builder $query): string
+    {
+        return match ($query->getConnection()->getDriverName()) {
+            'mysql', 'mariadb' => 'employee_occurrences.warnings IS NOT NULL AND JSON_LENGTH(employee_occurrences.warnings) > 0',
+            default => 'employee_occurrences.warnings IS NOT NULL AND json_valid(employee_occurrences.warnings) AND json_array_length(employee_occurrences.warnings) > 0',
+        };
     }
 
     private function assertStaff(User $actor): void

@@ -24,6 +24,114 @@ use Illuminate\Database\Eloquent\Builder;
 class MonthlyAttendanceReportService
 {
     /**
+     * Avalia se a emissão síncrona de prévia consolidada em competência aberta
+     * excede o orçamento operacional calibrado pelos benchmarks em MySQL/InnoDB.
+     * Competências fechadas (via snapshots) e consultas individuais nunca são bloqueadas.
+     *
+     * @param  array{establishment_id?: ?int, sector_id?: ?int, employee_id?: ?int, unassigned?: bool}  $filters
+     * @return array{blocked: bool, is_closed: bool, employees_count: int, punches_count: int, estimated_seconds: float, budget_seconds: int, message: ?string}
+     */
+    public function assessOpenConsolidationScope(int $year, int $month, User $actor, array $filters = []): array
+    {
+        $budgetSeconds = (int) config('reports.open_consolidation.sync_budget_seconds', 25);
+        $closedPeriod = ClosedPeriod::findForPeriod($year, $month);
+        $isClosed = $closedPeriod !== null && $closedPeriod->status === 'closed';
+
+        $establishmentId = ! empty($filters['establishment_id']) ? (int) $filters['establishment_id'] : null;
+        $sectorId = ! empty($filters['sector_id']) ? (int) $filters['sector_id'] : null;
+        $employeeId = ! empty($filters['employee_id']) ? (int) $filters['employee_id'] : null;
+        $unassigned = (bool) ($filters['unassigned'] ?? false);
+
+        $scopeService = app(SectorScopeService::class);
+        $managedSectorIds = $actor->role === UserRole::Manager
+            ? $scopeService->managedSectorIds($actor)
+            : null;
+
+        $scopeService->validateReportFilters($actor, $establishmentId, $sectorId, $employeeId);
+        if ($unassigned && (! $actor->isAdmin() || $sectorId !== null)) {
+            throw new AuthorizationException('Filtro Sem Setor não autorizado.');
+        }
+
+        if ($isClosed || $employeeId !== null || $budgetSeconds <= 0) {
+            return [
+                'blocked' => false,
+                'is_closed' => $isClosed,
+                'employees_count' => 0,
+                'punches_count' => 0,
+                'estimated_seconds' => 0.0,
+                'budget_seconds' => $budgetSeconds,
+                'message' => null,
+            ];
+        }
+
+        $scopedQuery = $this->scopedEmployeesQuery($actor, $establishmentId, $sectorId, null, $managedSectorIds, $unassigned);
+        $employeesCount = (clone $scopedQuery)->count();
+
+        $msPerEmployee = max(0.0, (float) config('reports.open_consolidation.ms_per_employee', 17.0));
+        $msPerPunch = max(0.0, (float) config('reports.open_consolidation.ms_per_punch', 1.0));
+        $minEmployeesForPunchCheck = max(1, (int) config('reports.open_consolidation.min_employees_for_punch_check', 100));
+        $budgetMs = $budgetSeconds * 1000.0;
+        $baseEmployeeMs = $employeesCount * $msPerEmployee;
+
+        if ($baseEmployeeMs <= $budgetMs && $employeesCount < $minEmployeesForPunchCheck) {
+            return [
+                'blocked' => false,
+                'is_closed' => false,
+                'employees_count' => $employeesCount,
+                'punches_count' => 0,
+                'estimated_seconds' => round($baseEmployeeMs / 1000.0, 1),
+                'budget_seconds' => $budgetSeconds,
+                'message' => null,
+            ];
+        }
+
+        $start = Carbon::createFromDate($year, $month, 1)->startOfDay();
+        $end = $start->copy()->endOfMonth()->endOfDay();
+
+        $punchesCount = PunchEvent::query()
+            ->whereIn('employee_id', (clone $scopedQuery)->select('employees.id'))
+            ->where('occurred_at_local', '>=', $start)
+            ->where('occurred_at_local', '<=', $end)
+            ->count();
+
+        $estimatedMs = $baseEmployeeMs + ($punchesCount * $msPerPunch);
+        $estimatedSeconds = round($estimatedMs / 1000.0, 1);
+
+        if ($estimatedMs <= $budgetMs) {
+            return [
+                'blocked' => false,
+                'is_closed' => false,
+                'employees_count' => $employeesCount,
+                'punches_count' => $punchesCount,
+                'estimated_seconds' => $estimatedSeconds,
+                'budget_seconds' => $budgetSeconds,
+                'message' => null,
+            ];
+        }
+
+        $guidance = ($sectorId === null && ! $unassigned)
+            ? 'Filtre por setor ou estabelecimento para emitir a prévia provisória com segurança, ou realize o fechamento formal da competência para emitir o consolidado geral via snapshots.'
+            : 'Filtre por servidor específico para emitir a prévia provisória, ou realize o fechamento formal da competência para emitir o consolidado completo via snapshots.';
+
+        return [
+            'blocked' => true,
+            'is_closed' => false,
+            'employees_count' => $employeesCount,
+            'punches_count' => $punchesCount,
+            'estimated_seconds' => $estimatedSeconds,
+            'budget_seconds' => $budgetSeconds,
+            'message' => sprintf(
+                'Prévia consolidada em aberto acima do limite operacional síncrono (%ds): o recorte atual reúne %d servidores e %d marcações (estimativa ~%.1fs). %s',
+                $budgetSeconds,
+                $employeesCount,
+                $punchesCount,
+                $estimatedSeconds,
+                $guidance
+            ),
+        ];
+    }
+
+    /**
      * Resolve todos os dados do relatório mensal consolidado de frequência.
      * Na competência fechada, lê ESTRITAMENTE dos snapshots congelados imutáveis.
      * Na competência aberta, realiza a apuração preliminar ao vivo, identificada como Provisória.

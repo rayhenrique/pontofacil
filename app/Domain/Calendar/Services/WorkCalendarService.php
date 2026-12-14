@@ -8,6 +8,7 @@ use App\Enums\CalendarEventType;
 use App\Enums\WorkBehavior;
 use App\Models\CalendarEvent;
 use App\Models\Establishment;
+use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
@@ -25,6 +26,7 @@ class WorkCalendarService
      * Resolve o calendário laboral para um dia específico.
      *
      * @param  int  $originalScheduledMinutes  Minutos da escala normal (WorkSchedule) para o dia
+     * @param  array<int, array<string, mixed>>  $expectedPeriods
      */
     public function resolveDay(
         CarbonInterface|string $date,
@@ -34,37 +36,13 @@ class WorkCalendarService
         ?Collection $prefetchedEvents = null,
     ): ResolvedCalendarDay {
         $dateStr = $date instanceof CarbonInterface ? $date->format('Y-m-d') : $date;
+        $normalizedPeriods = $this->normalizePeriods($expectedPeriods);
+        $hasOvernightPeriods = $this->hasOvernightSegments($normalizedPeriods);
 
         // 20.18.7 — Buscar eventos aplicáveis por hierarquia territorial
-        if ($prefetchedEvents !== null) {
-            $events = $prefetchedEvents->filter(function (CalendarEvent $e) use ($dateStr, $establishment) {
-                if (isset($e->active) && ! $e->active) {
-                    return false;
-                }
+        $events = $this->resolveEventsForDate($dateStr, $establishment, $prefetchedEvents);
 
-                $evDate = $e->event_date instanceof CarbonInterface
-                    ? $e->event_date->format('Y-m-d')
-                    : substr((string) $e->event_date, 0, 10);
-
-                if ($evDate !== $dateStr) {
-                    return false;
-                }
-
-                return $this->isEventApplicableTo($e, $establishment);
-            })->sortByDesc(fn (CalendarEvent $e) => $this->eventScopePriority($e))->values();
-        } else {
-            $events = CalendarEvent::forDate($dateStr, $establishment)
-                ->orderByRaw("CASE scope
-                    WHEN 'establishment' THEN 4
-                    WHEN 'municipal' THEN 3
-                    WHEN 'state' THEN 2
-                    WHEN 'national' THEN 1
-                    ELSE 0
-                END DESC")
-                ->get();
-        }
-
-        if ($events->isEmpty()) {
+        if ($events->isEmpty() && ! $hasOvernightPeriods) {
             return new ResolvedCalendarDay(
                 date: $dateStr,
                 isHoliday: false,
@@ -84,79 +62,112 @@ class WorkCalendarService
         $isHoliday = $events->contains(fn (CalendarEvent $e) => $e->type === CalendarEventType::Holiday);
         $isOptionalDay = $events->contains(fn (CalendarEvent $e) => $e->type === CalendarEventType::OptionalDay);
         $requiresCompensation = $events->contains(fn (CalendarEvent $e) => $e->requires_compensation);
+        $appliedEvents = $events->all();
 
         // Resolver minutos esperados e períodos especiais
         $expectedMinutes = $originalScheduledMinutes;
         $specialStart = null;
         $specialEnd = null;
-        $expectedWork = true;
+        $expectedWork = $originalScheduledMinutes > 0;
+        $activeSegments = $normalizedPeriods;
+        $totalPeriodMinutes = $this->sumSegments($normalizedPeriods);
+        $segmentsModified = false;
+        $isReducedWorkday = false;
+        $allDaySuspended = false;
 
-        $behavior = $dominantEvent->work_behavior;
+        if ($dominantEvent !== null) {
+            $behavior = $dominantEvent->work_behavior;
 
-        if ($behavior->suspendsWork()) {
-            // 20.18.9, 20.18.11, 20.18.12 — Jornada zerada
-            if ($dominantEvent->all_day) {
-                $expectedMinutes = 0;
-                $expectedWork = false;
-            } else {
-                // 20.18.6 — Evento parcial: suspende apenas o intervalo especificado
-                $specialStart = $dominantEvent->starts_at ? substr((string) $dominantEvent->starts_at, 0, 5) : null;
-                $specialEnd = $dominantEvent->ends_at ? substr((string) $dominantEvent->ends_at, 0, 5) : null;
+            if ($behavior->suspendsWork()) {
+                // 20.18.9, 20.18.11, 20.18.12 — Jornada zerada
+                if ($dominantEvent->all_day) {
+                    $allDaySuspended = true;
+                    $activeSegments = [];
+                    $expectedMinutes = 0;
+                    $expectedWork = false;
+                } else {
+                    // 20.18.6 — Evento parcial: suspende apenas o intervalo especificado
+                    $specialStart = $dominantEvent->starts_at ? substr((string) $dominantEvent->starts_at, 0, 5) : null;
+                    $specialEnd = $dominantEvent->ends_at ? substr((string) $dominantEvent->ends_at, 0, 5) : null;
 
-                // Calcular minutos do período suspenso e descontar da jornada esperada
-                if ($specialStart && $specialEnd) {
-                    if (! empty($expectedPeriods)) {
-                        $remainingMinutes = 0;
-                        foreach ($expectedPeriods as $period) {
-                            $pStart = substr((string) ($period['start'] ?? ''), 0, 5);
-                            $pEnd = substr((string) ($period['end'] ?? ''), 0, 5);
-                            if (! $pStart || ! $pEnd) {
-                                continue;
-                            }
-                            $periodDuration = $this->minutesBetween($pStart, $pEnd);
-                            $overlapStart = max($pStart, $specialStart);
-                            $overlapEnd = min($pEnd, $specialEnd);
-                            $overlapMinutes = ($overlapEnd > $overlapStart)
-                                ? $this->minutesBetween($overlapStart, $overlapEnd)
-                                : 0;
-                            $remainingMinutes += max(0, $periodDuration - $overlapMinutes);
+                    if ($specialStart && $specialEnd) {
+                        [$sStart, $sEnd] = $this->normalizeInterval($specialStart, $specialEnd);
+                        if ($normalizedPeriods !== []) {
+                            $activeSegments = $this->subtractWindow($activeSegments, $sStart, $sEnd);
+                            $segmentsModified = true;
+                        } else {
+                            $suspendedMinutes = max(0, $sEnd - $sStart);
+                            $expectedMinutes = max(0, $originalScheduledMinutes - $suspendedMinutes);
                         }
-                        $expectedMinutes = $remainingMinutes;
+                    }
+                    $expectedWork = $expectedMinutes > 0;
+                }
+            } elseif ($behavior === WorkBehavior::ReducedWorkday) {
+                // 20.18.6 — Expediente reduzido com horários configurados
+                $isReducedWorkday = true;
+                if (! $dominantEvent->all_day && $dominantEvent->starts_at && $dominantEvent->ends_at) {
+                    $specialStart = substr((string) $dominantEvent->starts_at, 0, 5);
+                    $specialEnd = substr((string) $dominantEvent->ends_at, 0, 5);
+                    [$wStart, $wEnd] = $this->normalizeInterval($specialStart, $specialEnd);
+
+                    if ($normalizedPeriods !== []) {
+                        $activeSegments = $this->intersectWindow($activeSegments, $wStart, $wEnd);
+                        $segmentsModified = true;
                     } else {
-                        $suspendedMinutes = $this->minutesBetween($specialStart, $specialEnd);
-                        $expectedMinutes = max(0, $originalScheduledMinutes - $suspendedMinutes);
+                        $expectedMinutes = max(0, $wEnd - $wStart);
                     }
                 }
                 $expectedWork = $expectedMinutes > 0;
             }
-        } elseif ($behavior === WorkBehavior::ReducedWorkday) {
-            // 20.18.6 — Expediente reduzido com horários configurados
-            if (! $dominantEvent->all_day && $dominantEvent->starts_at && $dominantEvent->ends_at) {
-                $specialStart = substr((string) $dominantEvent->starts_at, 0, 5);
-                $specialEnd = substr((string) $dominantEvent->ends_at, 0, 5);
+        }
 
-                if (! empty($expectedPeriods)) {
-                    $activeMinutes = 0;
-                    foreach ($expectedPeriods as $period) {
-                        $pStart = substr((string) ($period['start'] ?? ''), 0, 5);
-                        $pEnd = substr((string) ($period['end'] ?? ''), 0, 5);
-                        if (! $pStart || ! $pEnd) {
-                            continue;
-                        }
-                        $overlapStart = max($pStart, $specialStart);
-                        $overlapEnd = min($pEnd, $specialEnd);
-                        if ($overlapEnd > $overlapStart) {
-                            $activeMinutes += $this->minutesBetween($overlapStart, $overlapEnd);
-                        }
+        // Jornadas que atravessam a meia-noite: aplicar suspensão parcial da madrugada do dia seguinte
+        // somente quando houver sobreposição real com a parcela pós-meia-noite da jornada.
+        if (! $allDaySuspended && $hasOvernightPeriods && $this->hasOvernightSegments($activeSegments)) {
+            $nextDateStr = Carbon::parse($dateStr)->addDay()->format('Y-m-d');
+            $nextEvents = $this->resolveEventsForDate($nextDateStr, $establishment, $prefetchedEvents);
+            $nextDominant = $nextEvents->first();
+
+            if (
+                $nextDominant !== null
+                && $nextDominant->work_behavior->suspendsWork()
+                && ! $nextDominant->all_day
+                && $nextDominant->starts_at
+                && $nextDominant->ends_at
+            ) {
+                $nextStartStr = substr((string) $nextDominant->starts_at, 0, 5);
+                $nextEndStr = substr((string) $nextDominant->ends_at, 0, 5);
+                [$nStart, $nEnd] = $this->normalizeInterval($nextStartStr, $nextEndStr);
+                $shiftedStart = $nStart + 1440;
+                $shiftedEnd = $nEnd + 1440;
+
+                if ($this->overlapMinutes($activeSegments, $shiftedStart, $shiftedEnd) > 0) {
+                    $activeSegments = $this->subtractWindow($activeSegments, $shiftedStart, $shiftedEnd);
+                    $segmentsModified = true;
+                    $appliedEvents[] = $nextDominant;
+                    $requiresCompensation = $requiresCompensation || (bool) $nextDominant->requires_compensation;
+                    if ($specialStart === null) {
+                        $specialStart = $nextStartStr;
+                        $specialEnd = $nextEndStr;
                     }
-                    $expectedMinutes = $activeMinutes;
-                } else {
-                    $expectedMinutes = $this->minutesBetween($specialStart, $specialEnd);
                 }
+            }
+        }
+
+        if (! $allDaySuspended && $segmentsModified && $normalizedPeriods !== []) {
+            $remainingSegmentMinutes = $this->sumSegments($activeSegments);
+            if ($originalScheduledMinutes <= 0) {
+                $expectedMinutes = 0;
+            } elseif ($isReducedWorkday) {
+                $expectedMinutes = min($originalScheduledMinutes, $remainingSegmentMinutes);
+            } elseif ($totalPeriodMinutes > $originalScheduledMinutes) {
+                $removedMinutes = max(0, $totalPeriodMinutes - $remainingSegmentMinutes);
+                $expectedMinutes = max(0, $originalScheduledMinutes - $removedMinutes);
+            } else {
+                $expectedMinutes = $remainingSegmentMinutes;
             }
             $expectedWork = $expectedMinutes > 0;
         }
-        // NormalWorkday: mantém $expectedMinutes = $originalScheduledMinutes
 
         return new ResolvedCalendarDay(
             date: $dateStr,
@@ -167,21 +178,184 @@ class WorkCalendarService
             specialStart: $specialStart,
             specialEnd: $specialEnd,
             requiresCompensation: $requiresCompensation,
-            appliedEvents: $events->all(),
+            appliedEvents: $appliedEvents,
         );
     }
 
     /**
-     * Calcula os minutos entre dois horários HH:MM.
+     * @return Collection<int, CalendarEvent>
      */
-    private function minutesBetween(string $start, string $end): int
-    {
-        $startParts = explode(':', $start);
-        $endParts = explode(':', $end);
-        $startMinutes = (int) $startParts[0] * 60 + (int) ($startParts[1] ?? 0);
-        $endMinutes = (int) $endParts[0] * 60 + (int) ($endParts[1] ?? 0);
+    private function resolveEventsForDate(
+        string $dateStr,
+        ?Establishment $establishment,
+        ?Collection $prefetchedEvents,
+    ): Collection {
+        if ($prefetchedEvents !== null) {
+            return $prefetchedEvents->filter(function (CalendarEvent $e) use ($dateStr, $establishment) {
+                if (isset($e->active) && ! $e->active) {
+                    return false;
+                }
 
-        return max(0, $endMinutes - $startMinutes);
+                $evDate = $e->event_date instanceof CarbonInterface
+                    ? $e->event_date->format('Y-m-d')
+                    : substr((string) $e->event_date, 0, 10);
+
+                if ($evDate !== $dateStr) {
+                    return false;
+                }
+
+                return $this->isEventApplicableTo($e, $establishment);
+            })->sortByDesc(fn (CalendarEvent $e) => $this->eventScopePriority($e))->values();
+        }
+
+        return CalendarEvent::forDate($dateStr, $establishment)
+            ->orderByRaw("CASE scope
+                WHEN 'establishment' THEN 4
+                WHEN 'municipal' THEN 3
+                WHEN 'state' THEN 2
+                WHEN 'national' THEN 1
+                ELSE 0
+            END DESC")
+            ->orderBy('id', 'asc')
+            ->get();
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $expectedPeriods
+     * @return list<array{0: int, 1: int}>
+     */
+    private function normalizePeriods(array $expectedPeriods): array
+    {
+        $segments = [];
+        foreach ($expectedPeriods as $period) {
+            $pStart = substr((string) ($period['start'] ?? ''), 0, 5);
+            $pEnd = substr((string) ($period['end'] ?? ''), 0, 5);
+            if ($pStart === '' || $pEnd === '') {
+                continue;
+            }
+            $segments[] = $this->normalizeInterval($pStart, $pEnd);
+        }
+
+        return $segments;
+    }
+
+    /**
+     * Converte um intervalo HH:MM–HH:MM em minutos na linha do tempo do dia,
+     * normalizando viradas de meia-noite (fim <= início → +1440 min).
+     *
+     * @return array{0: int, 1: int}
+     */
+    private function normalizeInterval(string $start, string $end): array
+    {
+        $startMin = $this->toMinutes($start);
+        $endMin = $this->toMinutes($end);
+
+        if ($endMin <= $startMin) {
+            $endMin += 1440;
+        }
+
+        return [$startMin, $endMin];
+    }
+
+    private function toMinutes(string $time): int
+    {
+        $parts = explode(':', $time);
+
+        return ((int) $parts[0]) * 60 + (int) ($parts[1] ?? 0);
+    }
+
+    /**
+     * @param  list<array{0: int, 1: int}>  $segments
+     */
+    private function hasOvernightSegments(array $segments): bool
+    {
+        foreach ($segments as [, $end]) {
+            if ($end > 1440) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param  list<array{0: int, 1: int}>  $segments
+     */
+    private function sumSegments(array $segments): int
+    {
+        $total = 0;
+        foreach ($segments as [$start, $end]) {
+            $total += max(0, $end - $start);
+        }
+
+        return $total;
+    }
+
+    /**
+     * @param  list<array{0: int, 1: int}>  $segments
+     */
+    private function overlapMinutes(array $segments, int $winStart, int $winEnd): int
+    {
+        $overlap = 0;
+        foreach ($segments as [$start, $end]) {
+            $interStart = max($start, $winStart);
+            $interEnd = min($end, $winEnd);
+            if ($interEnd > $interStart) {
+                $overlap += ($interEnd - $interStart);
+            }
+        }
+
+        return $overlap;
+    }
+
+    /**
+     * @param  list<array{0: int, 1: int}>  $segments
+     * @return list<array{0: int, 1: int}>
+     */
+    private function subtractWindow(array $segments, int $cutStart, int $cutEnd): array
+    {
+        if ($cutEnd <= $cutStart) {
+            return $segments;
+        }
+
+        $remaining = [];
+        foreach ($segments as [$start, $end]) {
+            if ($end <= $cutStart || $start >= $cutEnd) {
+                $remaining[] = [$start, $end];
+
+                continue;
+            }
+            if ($start < $cutStart) {
+                $remaining[] = [$start, $cutStart];
+            }
+            if ($end > $cutEnd) {
+                $remaining[] = [$cutEnd, $end];
+            }
+        }
+
+        return $remaining;
+    }
+
+    /**
+     * @param  list<array{0: int, 1: int}>  $segments
+     * @return list<array{0: int, 1: int}>
+     */
+    private function intersectWindow(array $segments, int $winStart, int $winEnd): array
+    {
+        if ($winEnd <= $winStart) {
+            return [];
+        }
+
+        $clipped = [];
+        foreach ($segments as [$start, $end]) {
+            $interStart = max($start, $winStart);
+            $interEnd = min($end, $winEnd);
+            if ($interEnd > $interStart) {
+                $clipped[] = [$interStart, $interEnd];
+            }
+        }
+
+        return $clipped;
     }
 
     /**
